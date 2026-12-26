@@ -29,7 +29,7 @@ The planned integration will communicate with a small, separately configured loc
 
 A standard Marketplace download alone cannot configure the underlying network routing. The exact production setup and recovery procedure are part of the research roadmap.
 
-See [development roadmap](docs/roadmap.md) and [security policy](SECURITY.md).
+See the [detailed implementation and release roadmap](docs/roadmap.md), [pinned milestone tracker (#2)](https://github.com/superdingo101/ha-flightwall-display/issues/2), and [security policy](SECURITY.md). Hardware characterization is tracked in [#1](https://github.com/superdingo101/ha-flightwall-display/issues/1).
 
 ## Development
 
