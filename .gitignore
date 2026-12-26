@@ -221,3 +221,16 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local FlightWall lab artifacts (never publish)
+*.pcap
+*.pcapng
+*.apks
+*.apk
+*.msgpack
+*.key
+*.pem
+secrets.yaml
+config/.storage/
+local-lab/
+captures/
