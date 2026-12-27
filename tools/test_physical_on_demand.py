@@ -79,8 +79,8 @@ class LauncherTests(unittest.TestCase):
     def test_main_order_and_start_failure_cleanup(self):
         from contextlib import ExitStack
         from types import SimpleNamespace
-        for failed in (False, True):
-            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as d:
+        for failed, automatic in ((False,False),(True,False),(False,True),(True,True)):
+            with self.subTest(failed=failed, automatic=automatic), tempfile.TemporaryDirectory() as d:
                 base = Path(d)
                 config = base / "config"
                 config.mkdir()
@@ -137,6 +137,9 @@ class LauncherTests(unittest.TestCase):
                 argv = ["launcher", "--host", "test-gateway", "--existing-container", original,
                         "--config-dir", str(config), "--device", "10.0.0.2", "--listener", "10.0.0.1",
                         "--control", "192.168.0.10", "--interface", "wlan0"]
+                if automatic:
+                    argv.append("--automatic")
+                auto = unittest.mock.MagicMock()
                 with ExitStack() as stack:
                     for obj, attr, value in [
                         (lab.sys, "argv", argv), (lab.socket, "gethostname", lambda: "test-gateway"),
@@ -144,6 +147,7 @@ class LauncherTests(unittest.TestCase):
                         (lab, "cmd", fake_cmd), (lab, "tables", lambda: table_set.copy()),
                         (lab, "discover_target", lambda: "93.184.216.34"),
                         (lab, "verify_status", lambda *a: None), (lab, "say", lambda *a: None),
+                        (lab, "automatic_test", auto), (lab, "observations", lambda *a: (False,{})),
                         (lab.time, "sleep", lambda *a: None), (lab.secrets, "token_hex", lambda _: ident),
                         (lab.tempfile, "mkdtemp", lambda **kw: str(root)),
                     ]:
@@ -163,7 +167,85 @@ class LauncherTests(unittest.TestCase):
                 route = next(i for i, a in enumerate(events) if a[:3] == ("systemd-run", "--unit", unit))
                 self.assertLess(arm, bridge)
                 self.assertLess(bridge, route)
+                if automatic:
+                    self.assertLess(events.index((lab.NFT,"-c","-f","-")),arm)
+                self.assertEqual(auto.call_count, int(automatic and not failed))
                 self.assertIn(("systemctl", "stop", unit+"-rollback.timer"), events)
+
+    def test_observer_only_scoped_forward_counters(self):
+        from types import SimpleNamespace
+        cfg = SimpleNamespace(destinations=("93.184.216.34",), device="10.0.0.2", interface="wlan0")
+        batch = lab.observer_batch("flightwall_lab_0123456789abcdef", cfg)
+        self.assertIn('iifname "wlan0" ip saddr 10.0.0.2 ip daddr 93.184.216.34 tcp dport 80 counter name native_to_api', batch)
+        self.assertIn('oifname "wlan0" ip saddr 93.184.216.34 ip daddr 10.0.0.2 tcp sport 80 counter name native_from_api', batch)
+        for forbidden in ("dnat", "snat", "drop", "redirect", "flush", "delete"):
+            self.assertNotIn(forbidden, batch)
+        with self.assertRaises(lab.PreflightError):
+            lab.observer_batch("unused", SimpleNamespace(destinations=("1.1.1.1","8.8.8.8")))
+
+    def test_observations_parse_native_counters_and_active_set(self):
+        for elems in ([], ["93.184.216.34"]):
+            raw = {"nftables": [
+                {"counter":{"name":"native_to_api","packets":5}},
+                {"counter":{"name":"native_from_api","packets":8}},
+                {"set":{"name":"active_targets","elem":elems}},
+            ]}
+            with patch.object(lab,"cmd",return_value=subprocess.CompletedProcess([],0,json.dumps(raw),"")):
+                self.assertEqual(lab.observations("unused"),(bool(elems),{"native_to_api":5,"native_from_api":8}))
+
+    def test_http_capture_metadata_only_and_timeout_partial(self):
+        line = "12:00 IP 93.184.216.34.80 > 10.0.0.2.1234: tcp 128\n"
+        with patch.object(lab,"cmd",return_value=subprocess.CompletedProcess([],0,line*2,"")) as run:
+            self.assertEqual(lab.observe_http_ok("93.184.216.34"),2)
+            args = run.call_args.args
+            self.assertNotIn("-w", args)
+            self.assertIn("src host 93.184.216.34 and dst host 10.0.0.2",args[-1])
+            self.assertIn("0x20323030",args[-1])
+        with patch.object(lab,"cmd",side_effect=subprocess.TimeoutExpired("tcpdump",30,output=line.encode())):
+            self.assertEqual(lab.observe_http_ok("93.184.216.34"),1)
+        with patch.object(lab,"cmd",side_effect=subprocess.TimeoutExpired("tcpdump",30)):
+            self.assertEqual(lab.observe_http_ok("93.184.216.34"),0)
+
+    def test_native_evidence_requires_both_directions_success_and_no_local_delivery(self):
+        start = {"last_served_revision":4}
+        base = {"native_to_api":5,"native_from_api":5}
+        cases = [
+            (False, {"native_to_api":10,"native_from_api":10}, 1, start, True),
+            (False, {"native_to_api":5,"native_from_api":10}, 1, start, False),
+            (False, {"native_to_api":10,"native_from_api":5}, 1, start, False),
+            (False, {"native_to_api":10,"native_from_api":10}, 0, start, False),
+            (False, {"native_to_api":10,"native_from_api":10}, 1, {"last_served_revision":5}, False),
+            (True, {"native_to_api":10,"native_from_api":10}, 1, start, False),
+        ]
+        for active, after, count, finish, expected in cases:
+            with self.subTest(after=after,count=count,finish=finish,active=active), patch.object(lab.time,"sleep"), patch.object(lab,"say"), patch.object(lab,"idle_status",side_effect=[start,finish]), patch.object(lab,"observations",side_effect=[(False,base),(active,after)]), patch.object(lab,"observe_http_ok",return_value=count):
+                self.assertEqual(lab.observe_native({},None,"invented","unused","93.184.216.34","TEST",{}),expected)
+
+    def test_mutate_optimistic_revision_and_explicit_short_ttl(self):
+        base = {"epoch":"00000000-0000-4000-8000-000000000000","revision":4}
+        receipt = {"epoch":base["epoch"],"revision":5}
+        with patch.object(lab,"bridge_request",return_value=receipt) as req:
+            self.assertEqual(lab.mutate({},None,"invented",base,"PUT",line1="TEST",ttl_seconds=25),receipt)
+            self.assertEqual(req.call_args.args[4]["expected_revision"],4)
+            self.assertEqual(req.call_args.args[4]["ttl_seconds"],25)
+            self.assertIn("operation_id",req.call_args.args[4])
+        with patch.object(lab,"bridge_request",return_value=base):
+            with self.assertRaises(lab.PreflightError):
+                lab.mutate({},None,"invented",base,"DELETE")
+
+    def test_automatic_sequence_uses_two_messages_and_three_idle_windows(self):
+        def state(revision, mode="idle"):
+            return {"epoch":"test-epoch","revision":revision,"desired_state":mode}
+        s0, s1, s2, s3, s4 = state(0),state(1,"message"),state(2),state(3,"message"),state(4)
+        # API GET initial, before clear, expiry observed. Other status
+        # calls are represented by the idle_status and wait_served mocks.
+        with patch.object(lab,"bridge_request",side_effect=[s0,s1,s4]), patch.object(lab,"idle_status",side_effect=[s0,s2]), patch.object(lab,"mutate",side_effect=[s1,s2,s3]) as change, patch.object(lab,"wait_served") as served, patch.object(lab,"observe_native",return_value=True) as native, patch.object(lab.time,"sleep"), patch.object(lab,"say"):
+            lab.automatic_test({},None,"invented","unused","93.184.216.34")
+        self.assertEqual([call.args[4] for call in change.call_args_list],["PUT","DELETE","PUT"])
+        self.assertEqual(change.call_args_list[0].kwargs["ttl_seconds"],45)
+        self.assertEqual(change.call_args_list[2].kwargs["ttl_seconds"],25)
+        self.assertEqual(served.call_count,2)
+        self.assertEqual([call.args[5] for call in native.call_args_list],["BASELINE","AFTER EXPLICIT CLEAR","AFTER AUTOMATIC EXPIRY"])
 
     def test_owner_write_private(self):
         with tempfile.TemporaryDirectory() as d:
