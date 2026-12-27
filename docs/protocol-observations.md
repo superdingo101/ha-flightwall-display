@@ -14,7 +14,20 @@ Status: experimental, one owner-authorized Mini with stock firmware; not a suppo
 | 5 left | `dest` | Independent destination text; long value clipped with ellipsis |
 | 5 right | `orig_iata` and `dest_iata` | Firmware-composed string with hyphen, e.g. `FAN-OFF` |
 
-Rows 1/3/4 full width; rows 2/5 split. App explicitly reports 10 characters for row 2 slots, and simultaneous split-slot rendering was observed. Empty slots and repeating the same field in multiple slots were demonstrated. Full-width maximum, per-field allowed characters, title and short-name fallbacks, numeric formatting, and general layout independence require additional tests. Route is not an arbitrary seventh free-form string.
+Rows 1/3/4 full width; rows 2/5 split. App explicitly reports 10 characters for row 2 slots, and simultaneous split-slot rendering was observed. Empty slots and repeating the same field in multiple slots were demonstrated. Full-width maximum, per-field allowed characters, title and short-name fallbacks, numeric formatting outside the tested values/units, and general layout independence require additional tests. Route is not an arbitrary seventh free-form string.
+
+## Numeric slot rendering
+
+Tested No Logo geometry: row 2 left altitude, row 2 right speed, row 5 left track, row 5 right vertical rate, other rows locally authored text. Stock units were ft, mph, deg, fpm. Two independently generated, visibly labeled records had the following values and physical output:
+
+| Field | NUMERIC A input → rendered | NUMERIC B input → rendered | Supported inference |
+| --- | --- | --- | --- |
+| Altitude | `alt_b=1000.0`, `alt_g=2000.0` → `3.3kft` | `alt_b=3000.0`, `alt_g=4000.0` → `9.8kft` | Uses barometric altitude when both are present in these fixtures, meters → feet; abbreviated thousands with one decimal at these magnitudes |
+| Speed | `vel=100.0` → `224mph` | `vel=200.0` → `447mph` | m/s → mph, rounded to whole units |
+| Track | `trk=123.4` → `123deg` | `trk=270.6` → `271deg` | Degrees, rounded to whole units |
+| Vertical rate | `vr=-5.0` → `-984fpm` | `vr=4.0` → `+787fpm` | m/s → ft/min, rounded to whole units with explicit positive/negative sign |
+
+Both frames physically rendered in the configured split slots. One control and seven probe responses were served, approximately ten seconds apart; the time-bounded run and firewall cleanup passed. No captured aircraft records or opaque metadata were required. Units, rounding and suffixes are firmware-controlled. These slots are not verified arbitrary text channels; a profile may map compatible numeric quantities only when the selected units and semantic meaning agree. Do not disguise unrelated HA quantities with misleading aircraft units. Altitude fallback when barometric altitude is missing, abbreviation thresholds, zero/negative/boundary behavior, alternate unit preferences, and whether all geometries use identical formatting remain untested.
 
 ## Independently authored response
 
