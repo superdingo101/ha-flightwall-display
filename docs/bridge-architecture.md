@@ -82,13 +82,13 @@ Start with exactly the known local `POST /v2/flights` path on a separate device 
 | --- | --- |
 | Accepted message with TTL | Serve the current local revision on the next valid device poll. |
 | Replacement | Atomically replace state and expiry; never revive earlier content after the newer message expires. |
-| Clear or TTL expired | Discard message from current state immediately and serve a validated empty response on subsequent polls. **Physical test pending; do not expose clear/expiry as a finished capability before the screen's behavior is observed.** |
+| Clear or TTL expired | Discard message from current state immediately and serve a validated empty response on subsequent polls. The local empty-response fixture `{"v":1,"f":[]}` physically cleared the prior HA frame to the configured clock on the next probe after approximately ten seconds of display; repeated empty responses maintained the clock, and removing the temporary route restored flights. This is fixture-level evidence only; dynamic control API TTL/clear, disconnect/caching and restart behavior need separate tests. |
 | Restart or crash | Default to idle; do not persist active message text, queued content, or stale flight data. Persistent local registry and secret references only, permission restricted. |
 | Network loss/device not polling | Last-contact becomes stale; no promise that cached physical text disappears at its TTL. Report uncertainty. |
 | Incompatible firmware | Disable custom capabilities; require owner review and restore stock via independent rollback. Never guess new fields. |
 | User chooses stock flight operation | Remove approved local diversion independently of HA/control-service availability, then verify ordinary live tracking and prior app layout. No automatic routing action in HA or non-root bridge. |
 
-**Critical distinction:** clearing local messages is not the same as returning to live flights. The device may show its own no-flight screen, and stale physical content may remain if the device disconnects. Do not label a clear as "flight mode." No synthetic frame or HA content is submitted to an external service. An eventual mixed/hybrid mode requires a separately verified authorized live-flight path; no replay of old aircraft records as current, and no unbounded/proxy-anywhere capability.
+**Critical distinction:** clearing local messages is not the same as returning to live flights. The device showed its configured clock in the empty-response test and may show a different no-flight screen with other preferences, and stale physical content may remain if the device disconnects. Do not label a clear as "flight mode." No synthetic frame or HA content is submitted to an external service. An eventual mixed/hybrid mode requires a separately verified authorized live-flight path; no replay of old aircraft records as current, and no unbounded/proxy-anywhere capability.
 
 ## Threat model and acceptance
 
@@ -104,7 +104,7 @@ Start with exactly the known local `POST /v2/flights` path on a separate device 
 
 ## Gates before M3 and first HA use
 
-- [ ] Accept M1 conservative text profile and exact supported character/length behavior, with a physical clear-response test and existing geometry evidence. Record unknowns and defer research, not false passes.
+- [ ] Accept M1 conservative text profile and exact supported character/length behavior, with the completed fixture-level physical clear-response test and remaining exact geometry evidence. Record unknowns and defer research, not false passes.
 - [ ] Approve design/contract and threat model; define final limits with tests.
 - [ ] Validate safe enrollment, isolation, constrained device-facing requests, and rollback on real hardware (including bridge unavailable), with no changes to ordinary configuration/TLS or other devices.
 - [ ] Implement/test an unprivileged synthetic encoder and state engine before network-facing bridge features. Validate using only invented fixtures.
