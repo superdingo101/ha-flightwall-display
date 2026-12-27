@@ -79,8 +79,8 @@ class LauncherTests(unittest.TestCase):
     def test_main_order_and_start_failure_cleanup(self):
         from contextlib import ExitStack
         from types import SimpleNamespace
-        for failed, automatic in ((False,False),(True,False),(False,True),(True,True)):
-            with self.subTest(failed=failed, automatic=automatic), tempfile.TemporaryDirectory() as d:
+        for failed, automatic, recovery in ((False,False,False),(True,False,False),(False,True,False),(True,True,False),(False,False,True),(True,False,True)):
+            with self.subTest(failed=failed, automatic=automatic, recovery=recovery), tempfile.TemporaryDirectory() as d:
                 base = Path(d)
                 config = base / "config"
                 config.mkdir()
@@ -139,7 +139,15 @@ class LauncherTests(unittest.TestCase):
                         "--control", "192.168.0.10", "--interface", "wlan0"]
                 if automatic:
                     argv.append("--automatic")
+                if recovery:
+                    argv.append("--recovery-test")
                 auto = unittest.mock.MagicMock()
+                recover = unittest.mock.MagicMock()
+                def post_cleanup(*args):
+                    self.assertEqual(table_set, set())
+                    self.assertEqual(containers, {original})
+                    self.assertFalse(root.exists())
+                    events.append(("post-cleanup",))
                 with ExitStack() as stack:
                     for obj, attr, value in [
                         (lab.sys, "argv", argv), (lab.socket, "gethostname", lambda: "test-gateway"),
@@ -147,7 +155,8 @@ class LauncherTests(unittest.TestCase):
                         (lab, "cmd", fake_cmd), (lab, "tables", lambda: table_set.copy()),
                         (lab, "discover_target", lambda: "93.184.216.34"),
                         (lab, "verify_status", lambda *a: None), (lab, "say", lambda *a: None),
-                        (lab, "automatic_test", auto), (lab, "observations", lambda *a: (False,{})),
+                        (lab, "automatic_test", auto), (lab, "recovery_test", recover),
+                        (lab, "post_cleanup_recovery", post_cleanup), (lab, "observations", lambda *a: (False,{})),
                         (lab.time, "sleep", lambda *a: None), (lab.secrets, "token_hex", lambda _: ident),
                         (lab.tempfile, "mkdtemp", lambda **kw: str(root)),
                     ]:
@@ -167,9 +176,11 @@ class LauncherTests(unittest.TestCase):
                 route = next(i for i, a in enumerate(events) if a[:3] == ("systemd-run", "--unit", unit))
                 self.assertLess(arm, bridge)
                 self.assertLess(bridge, route)
-                if automatic:
+                if automatic or recovery:
                     self.assertLess(events.index((lab.NFT,"-c","-f","-")),arm)
                 self.assertEqual(auto.call_count, int(automatic and not failed))
+                self.assertEqual(recover.call_count, int(recovery and not failed))
+                self.assertEqual(events.count(("post-cleanup",)), int(recovery and not failed))
                 self.assertIn(("systemctl", "stop", unit+"-rollback.timer"), events)
 
     def test_observer_only_scoped_forward_counters(self):
@@ -275,6 +286,113 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual([call.args[-1] for call in served.call_args_list],[45,40])
         sleep.assert_called_once_with(10)
         self.assertEqual([call.args[5] for call in native.call_args_list],["BASELINE","AFTER EXPLICIT CLEAR","AFTER AUTOMATIC EXPIRY"])
+
+    def test_automatic_does_not_send_second_message_after_inconclusive_clear(self):
+        from contextlib import ExitStack
+        s0 = {"revision":0,"epoch":"e","desired_state":"idle"}
+        s1 = {"revision":1,"epoch":"e","desired_state":"message"}
+        s2 = {"revision":2,"epoch":"e","desired_state":"idle"}
+        with ExitStack() as stack:
+            for obj, name, mock in [
+                (lab, "bridge_request", unittest.mock.Mock(side_effect=[s0,s1])),
+                (lab, "idle_status", unittest.mock.Mock(return_value=s0)),
+                (lab, "observe_native", unittest.mock.Mock(side_effect=[(True,True),(False,False)])),
+                (lab, "observations", unittest.mock.Mock(return_value=(False,{}))),
+                (lab, "wait_served", unittest.mock.Mock()),
+                (lab, "mutate", unittest.mock.Mock(side_effect=[s1,s2])),
+                (lab, "say", unittest.mock.Mock()),
+                (lab.time, "sleep", unittest.mock.Mock()),
+            ]:
+                stack.enter_context(patch.object(obj,name,mock))
+            with self.assertRaisesRegex(lab.PreflightError,"expiry test deferred"):
+                lab.automatic_test({},None,"invented","unused","93.184.216.34")
+            self.assertEqual([x.args[4] for x in lab.mutate.call_args_list],["PUT","DELETE"])
+
+    def test_recovery_phase_counts_alternate_destinations_and_connection_flags(self):
+        device,target,other = "10.0.0.2","93.184.216.34","8.8.8.8"
+        filters=lab.recovery_filters(device)
+        self.assertIn("host 10.0.0.2 and tcp port 80",filters["tcp80"])
+        self.assertIn("host 10.0.0.2 and tcp port 443",filters["tcp443"])
+        self.assertIn("0x01",filters["fin"])
+        self.assertIn("0x04",filters["rst"])
+        caps={name:[] for name in filters}
+        old=(9,device,1234,target,80)
+        new=(12,device,2345,other,80)
+        reply=(13,other,80,device,2345)
+        caps["posts"]=[old,new]
+        caps["tcp80"]=[old,new,reply]
+        caps["syn"]=[new]
+        caps["fin"]=[reply]
+        caps["tcp443"]=[(15,device,3456,other,443)]
+        caps["response_data"]=[reply]
+        caps["http_2xx"]=[reply]
+        with patch.object(lab,"say") as say:
+            result=lab.recovery_phase(caps,device,target,10,20,"TEST")
+        report="\n".join(x.args[0] for x in say.call_args_list)
+        self.assertEqual(result["posts"],0)
+        self.assertIn("Flight POST packets to other destinations: 1",report)
+        self.assertIn("Outbound TCP80 packets to enrolled API target: 0",report)
+        self.assertIn("TCP80 FIN packets: 1",report)
+        self.assertIn("TCP443 packets, both directions: 1",report)
+        for secret in (device,target,other,"2345"):
+            self.assertNotIn(secret,report)
+
+    def test_recovery_single_message_and_bounded_observation(self):
+        from concurrent.futures import Future
+        from contextlib import ExitStack
+        device,target="10.0.0.2","93.184.216.34"
+        s0={"epoch":"e","revision":0,"desired_state":"idle"}
+        s1={"epoch":"e","revision":1,"desired_state":"message","last_served_revision":1}
+        s2={"epoch":"e","revision":2,"desired_state":"idle","last_served_revision":1}
+        caps={name:[] for name in lab.recovery_filters(device)}
+        post=(40,device,1234,target,80)
+        reply=(41,target,80,device,1234)
+        for name, value in [("posts",[post]),("tcp80",[post,reply]),("response_data",[reply]),("http_2xx",[reply])]:
+            caps[name]=value
+        future=Future()
+        future.set_result(caps)
+        pool=unittest.mock.Mock()
+        pool.submit.return_value=future
+        clock=[0]
+        def sleep(seconds):
+            clock[0]+=seconds
+        def delivered(*_):
+            clock[0]+=9
+        before={"native_to_api":1,"native_from_api":1,"local_input":0}
+        after={"native_to_api":1,"native_from_api":1,"local_input":6}
+        idle_after={"native_to_api":12,"native_from_api":13,"local_input":6}
+        for resumed in (False,True):
+            clock[0]=0
+            pool.reset_mock()
+            with ExitStack() as stack:
+                patches=[
+                    (lab,"bridge_request",unittest.mock.Mock(side_effect=[s0,s1])),
+                    (lab,"observe_native",unittest.mock.Mock(return_value=(True,True))),
+                    (lab,"idle_status",unittest.mock.Mock(side_effect=[s0,s2,s2])),
+                    (lab,"mutate",unittest.mock.Mock(side_effect=[s1,s2])),
+                    (lab,"wait_served",unittest.mock.Mock(side_effect=delivered)),
+                    (lab,"observations",unittest.mock.Mock(side_effect=[(False,before),(False,after),(False,idle_after if resumed else after)])),
+                    (lab,"ThreadPoolExecutor",unittest.mock.Mock(return_value=pool)),
+                    (lab.time,"time",unittest.mock.Mock(side_effect=[0,2,11,21,28,150])),
+                    (lab.time,"monotonic",unittest.mock.Mock(side_effect=lambda:clock[0])),
+                    (lab.time,"sleep",unittest.mock.Mock(side_effect=sleep)),
+                    (lab,"say",unittest.mock.Mock()),
+                ]
+                for obj,name,mock in patches:
+                    stack.enter_context(patch.object(obj,name,mock))
+                lab.recovery_test({},None,"invented","unused",target)
+                self.assertEqual([x.args[4] for x in lab.mutate.call_args_list],["PUT","DELETE"])
+                self.assertEqual(lab.mutate.call_args_list[0].kwargs["line1"],"RECOVERY TEST")
+                self.assertEqual(pool.submit.call_args.args[-1],150)
+                pool.shutdown.assert_called_once_with(wait=False,cancel_futures=True)
+                report="\n".join(x.args[0] for x in lab.say.call_args_list)
+                self.assertIn("IDLE RECOVERY ROUTING: "+("PASS" if resumed else "INCONCLUSIVE"),report)
+
+    def test_post_cleanup_refuses_existing_test_table(self):
+        with patch.object(lab,"tables",return_value={"flightwall_lab_other"}), patch.object(lab,"capture_window") as capture, patch.object(lab,"say"):
+            with self.assertRaises(lab.PreflightError):
+                lab.post_cleanup_recovery("93.184.216.34")
+            capture.assert_not_called()
 
     def test_passive_filters_scoped_and_status_classes(self):
         filters = lab.passive_filters("10.0.0.2")
