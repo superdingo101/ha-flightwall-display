@@ -12,8 +12,8 @@ Here the idle behavior changes at the gateway rather than in the bridge.
 - While idle, the display uses its original flight service directly. Our
   application does not fetch, relay, store, inspect or alter vendor responses.
 - A separate, explicitly authorized gateway controller polls the existing
-  authenticated HTTPS display status API (one second target cadence, two-second
-  socket timeout, verified CA and IP identity, no redirect following). It sees
+  authenticated HTTPS display status API (one second target cadence, two-second whole-exchange deadline
+  including TLS and response headers, verified CA and IP identity, no redirect following). It sees
   only control metadata, not message text or aircraft data. The current API
   token is reused; it is not a distinct read-only credential. The controller
   makes only GET requests.

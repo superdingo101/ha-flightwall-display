@@ -140,8 +140,28 @@ class StatusClient:
         self.ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
 
     def read(self):
+        # This standalone Linux controller runs on the main thread and owns
+        # SIGALRM. Socket timeouts alone cannot bound slow-drip headers or
+        # TLS records. Interrupt the whole exchange with a wall-time deadline.
+        if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
+            raise ValueError('status request requires an unused real-time timer')
+
+        def timeout(*_):
+            raise TimeoutError('status deadline')
+
+        previous = signal.signal(signal.SIGALRM, timeout)
+        try:
+            start = time.monotonic()
+            signal.setitimer(signal.ITIMER_REAL, HTTP_TIMEOUT)
+            return self._read(start)
+        except TimeoutError:
+            return 0
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def _read(self, start):
         cfg = self.config
-        start = time.monotonic()
         conn = http.client.HTTPSConnection(cfg.control, cfg.control_port,
                                             timeout=HTTP_TIMEOUT, context=self.ssl_context)
         try:

@@ -128,6 +128,7 @@ class StatusClientTests(unittest.TestCase):
         import ssl
         import http.server
         import threading
+        import time
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.cert = str(Path(cls.tmp.name) / 'cert.pem')
@@ -141,6 +142,19 @@ class StatusClientTests(unittest.TestCase):
             def do_GET(self):
                 self.server.calls += 1
                 code, data = self.server.answer
+                if code == 299:
+                    # A response that never finishes its headers within the
+                    # deadline but stays under the per-read socket timeout.
+                    try:
+                        self.wfile.write(b'HTTP/1.0 200 OK\r\n')
+                        self.wfile.flush()
+                        for _ in range(12):
+                            time.sleep(.3)
+                            self.wfile.write(b'X-Test: slow\r\n')
+                            self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
                 if self.headers.get('Authorization') != 'Bearer ' + 'a' * 43:
                     code, data = 401, b'{}'
                 elif self.path != '/v1/displays/' + cls.display_id:
@@ -200,3 +214,15 @@ class StatusClientTests(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     self.client().read()
+
+    def test_slow_headers_do_not_exceed_total_deadline(self):
+        import signal
+        import time
+        self.server.answer = (299, b'')
+        before = time.monotonic()
+        self.assertEqual(self.client().read(), 0)
+        self.assertLess(time.monotonic() - before, 2.6)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        # A subsequent healthy request still works.
+        self.setUp()
+        self.assertEqual(self.client().read(), 5000)
