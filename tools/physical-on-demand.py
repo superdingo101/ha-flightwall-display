@@ -30,6 +30,13 @@ LISTENER = ""
 CONTROL = ""
 INTERFACE = ""
 DURATION = 300
+CLEAR_TTL = 60
+CLEAR_DELIVERY_WAIT = 45
+CLEAR_VISIBLE_HOLD = 10
+EXPIRY_TTL = 45
+EXPIRY_DELIVERY_WAIT = 40
+NATIVE_CHECK_SECONDS = 35
+COUNTER_NAMES = {"native_to_api", "native_from_api", "local_input"}
 NFT = "/usr/sbin/nft"
 
 def say(msg):
@@ -95,11 +102,16 @@ def observer_batch(table, config):
     return (
         f"add counter ip {table} native_to_api\n"
         f"add counter ip {table} native_from_api\n"
+        f"add counter ip {table} local_input\n"
         f"add chain ip {table} observe_forward {{ type filter hook forward priority 100; policy accept; }}\n"
         f'add rule ip {table} observe_forward iifname "{config.interface}" '
         f"ip saddr {config.device} ip daddr {target} tcp dport 80 counter name native_to_api\n"
         f'add rule ip {table} observe_forward oifname "{config.interface}" '
         f"ip saddr {target} ip daddr {config.device} tcp sport 80 counter name native_from_api\n"
+        f"add chain ip {table} observe_input {{ type filter hook input priority -1; policy accept; }}\n"
+        f'add rule ip {table} observe_input iifname "{config.interface}" '
+        f"ip saddr {config.device} ip daddr {config.listener} tcp dport {config.device_port} "
+        "ct status dnat counter name local_input\n"
     )
 
 
@@ -109,12 +121,12 @@ def observations(table):
     active = None
     for entry in raw["nftables"]:
         counter = entry.get("counter", {})
-        if counter.get("name") in ("native_to_api", "native_from_api"):
+        if counter.get("name") in COUNTER_NAMES:
             counters[counter["name"]] = counter["packets"]
         aset = entry.get("set", {})
         if aset.get("name") == "active_targets":
             active = bool(aset.get("elem", []))
-    require(active is not None and counters.keys() == {"native_to_api", "native_from_api"}
+    require(active is not None and counters.keys() == COUNTER_NAMES
             and all(type(v) is int and v >= 0 for v in counters.values()),
             "diagnostic counters are not ready")
     return active, counters
@@ -243,19 +255,44 @@ def mutate(c, ca, token, status, method, **fields):
     return receipt
 
 
-def wait_served(c, ca, token, receipt):
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        status = bridge_request(c, ca, token)
-        require(status.get("epoch") == receipt["epoch"] and
-                status.get("revision") == receipt["revision"] and
-                status.get("desired_state") == "message",
-                "message replaced or expired before delivery")
-        if status.get("last_served_revision") == receipt["revision"]:
-            say("Local message served to physical device: PASS")
-            return
-        time.sleep(1)
-    raise PreflightError("message delivery to the physical device was not observed")
+def counter_delta(before, after):
+    result = {k: after[k] - before[k] for k in COUNTER_NAMES}
+    require(all(v >= 0 for v in result.values()), "diagnostic counter unexpectedly reset")
+    return result
+
+
+def wait_served(c, ca, token, receipt, table, before, timeout):
+    started = time.monotonic()
+    deadline = started + timeout
+    next_progress = 10
+    try:
+        while time.monotonic() < deadline:
+            status = bridge_request(c, ca, token)
+            require(status.get("epoch") == receipt["epoch"] and
+                    status.get("revision") == receipt["revision"] and
+                    status.get("desired_state") == "message",
+                    "message replaced or expired before delivery")
+            if status.get("last_served_revision") == receipt["revision"]:
+                say(f"Local message served to physical device: PASS ({time.monotonic()-started:.1f}s)")
+                return
+            elapsed = time.monotonic() - started
+            if elapsed >= next_progress:
+                say(f"Waiting for next device poll: {int(elapsed)}s / {timeout}s")
+                next_progress += 10
+            time.sleep(1)
+        raise PreflightError("message delivery to the physical device was not observed")
+    finally:
+        # Evidence remains useful even if a poll never reaches the bridge.
+        # No conntrack flushes, forced disconnects or vendor request replay.
+        try:
+            active, after = observations(table)
+            delta = counter_delta(before, after)
+            say("Delivery-window temporary lease active: " + ("YES" if active else "NO"))
+            say(f"Delivery-window redirected INPUT packets: {delta['local_input']}")
+            say(f"Delivery-window native outbound packets: {delta['native_to_api']}")
+            say(f"Delivery-window native inbound packets: {delta['native_from_api']}")
+        except (PreflightError, OSError, subprocess.SubprocessError, ValueError):
+            say("Delivery-window counter diagnostics unavailable.")
 
 
 def idle_status(c, ca, token, expected):
@@ -267,45 +304,56 @@ def idle_status(c, ca, token, expected):
     return status
 
 
-def observe_http_ok(target):
-    # On the device-facing interface, match the HTTP status line only.
-    # No capture files, body dumps, URLs or raw addresses are emitted.
-    offset = "((tcp[12] & 0xf0) >> 2)"
-    filt = (f"ip and src host {target} and dst host {DEVICE} and tcp src port 80 and "
-            f"tcp[{offset}:4] = 0x48545450 and tcp[{offset}+8:4] = 0x20323030")
-    try:
-        result = cmd("tcpdump", "-nn", "-q", "-l", "-i", INTERFACE, "-s", "128",
-                     "-c", "2", filt, timeout=30, check=False)
-        output = result.stdout if result.returncode == 0 else ""
-    except subprocess.TimeoutExpired as exc:
-        # One matching packet can still be useful if the same interval has
-        # native forward traffic in both directions.
-        output = exc.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode("ascii", errors="replace")
-    return len(re.findall(r"\bIP\s+\S+\s+>\s+\S+:", output))
+def correlate_native(captures, device, target):
+    # Match response metadata to an observed outbound flight POST on the same
+    # IPv4 connection tuple, in timestamp order. This does not interpret bodies.
+    requests = [p for p in captures["posts"]
+                if p[1] == device and p[3] == target and p[4] == 80]
+    earliest = {}
+    for p in requests:
+        earliest[p[2]] = min(p[0], earliest.get(p[2], p[0]))
+    def count_incoming(name):
+        return sum(p[1] == target and p[2] == 80 and p[3] == device
+                   and p[4] in earliest and p[0] >= earliest[p[4]]
+                   for p in captures[name])
+    return {"posts": len(requests), "response_data": count_incoming("response_data"),
+            **{f"http_{digit}xx": count_incoming(f"http_{digit}xx") for digit in "2345"}}
 
 
 def observe_native(c, ca, token, table, target, name, expected):
-    say(f"=== {name}: CHECKING NORMAL FLIGHT TRAFFIC ===")
+    say(f"=== {name}: CHECKING NORMAL FLIGHT TRAFFIC ({NATIVE_CHECK_SECONDS}s) ===")
     # Five-second lease plus margin, allowing the last local connection to end.
     time.sleep(7)
     start = idle_status(c, ca, token, expected)
     active, before = observations(table)
     require(not active, "temporary diversion is still active during idle")
-    http_count = observe_http_ok(target)
+    filters = passive_filters(DEVICE)
+    filters = {k: v for k, v in filters.items() if k in
+               ("posts", "response_data", "http_2xx", "http_3xx", "http_4xx", "http_5xx")}
+    captures = capture_window(filters, NATIVE_CHECK_SECONDS)
+    evidence = correlate_native(captures, DEVICE, target)
     active, after = observations(table)
     finish = idle_status(c, ca, token, expected)
-    deltas = {k: after[k] - before[k] for k in before}
+    deltas = counter_delta(before, after)
     local_unchanged = finish.get("last_served_revision") == start.get("last_served_revision")
     say(f"Native device-to-API packets: {deltas['native_to_api']}")
     say(f"Native API-to-device packets: {deltas['native_from_api']}")
-    say(f"Device-facing HTTP 200 packets: {http_count}")
+    say(f"Observed flight POST packets: {evidence['posts']}")
+    say(f"Matched incoming TCP payload packets: {evidence['response_data']}")
+    say("Matched HTTP classes 2xx/3xx/4xx/5xx: " +
+        "/".join(str(evidence[f"http_{digit}xx"]) for digit in "2345"))
+    say(f"Redirected INPUT packets in idle window: {deltas['local_input']}")
     say("Local bridge delivery unchanged: " + ("YES" if local_unchanged else "NO"))
-    passed = (not active and all(delta > 0 for delta in deltas.values())
-              and http_count > 0 and local_unchanged)
-    say(f"{name}: " + ("PASS" if passed else "INCONCLUSIVE"))
-    return passed
+    routing_pass = (not active and deltas["native_to_api"] > 0
+                    and deltas["native_from_api"] > 0 and deltas["local_input"] == 0
+                    and evidence["posts"] > 0 and evidence["response_data"] > 0
+                    and local_unchanged)
+    say(f"{name} ROUTING: " + ("PASS" if routing_pass else "INCONCLUSIVE"))
+    http_success = routing_pass and evidence["http_2xx"] > 0
+    if evidence["http_4xx"] or evidence["http_5xx"]:
+        say(f"{name} HTTP: upstream error-status packet observed")
+    say(f"{name} HTTP SUCCESS: " + ("PASS" if http_success else "INCONCLUSIVE"))
+    return routing_pass, http_success
 
 
 def automatic_test(c, ca, token, table, target):
@@ -314,11 +362,12 @@ def automatic_test(c, ca, token, table, target):
     status = bridge_request(c, ca, token)
     results = [observe_native(c, ca, token, table, target, "BASELINE", status)]
     status = idle_status(c, ca, token, status)
-    say("=== CLEAR TEST MESSAGE (clear after delivery + 10 seconds) ===")
+    say(f"=== CLEAR TEST MESSAGE (up to {CLEAR_DELIVERY_WAIT}s to catch a poll; clear {CLEAR_VISIBLE_HOLD}s after delivery) ===")
+    _, before = observations(table)
     receipt = mutate(c, ca, token, status, "PUT", line1="CLEAR TEST",
-                     line2="AUTO RESTORE", ttl_seconds=45)
-    wait_served(c, ca, token, receipt)
-    time.sleep(10)
+                     line2="AUTO RESTORE", ttl_seconds=CLEAR_TTL)
+    wait_served(c, ca, token, receipt, table, before, CLEAR_DELIVERY_WAIT)
+    time.sleep(CLEAR_VISIBLE_HOLD)
     status = bridge_request(c, ca, token)
     require(status.get("desired_state") == "message" and
             status.get("epoch") == receipt["epoch"] and
@@ -327,11 +376,12 @@ def automatic_test(c, ca, token, table, target):
     cleared = mutate(c, ca, token, status, "DELETE")
     results.append(observe_native(c, ca, token, table, target, "AFTER EXPLICIT CLEAR", cleared))
     status = idle_status(c, ca, token, cleared)
-    say("=== EXPIRY TEST MESSAGE (25-second lifetime) ===")
+    say(f"=== EXPIRY TEST MESSAGE ({EXPIRY_TTL}-second total lifetime) ===")
+    _, before = observations(table)
+    deadline = time.monotonic() + EXPIRY_TTL + 5
     receipt = mutate(c, ca, token, status, "PUT", line1="EXPIRY TEST",
-                     line2="AUTO RESTORE", ttl_seconds=25)
-    wait_served(c, ca, token, receipt)
-    deadline = time.monotonic() + 30
+                     line2="AUTO RESTORE", ttl_seconds=EXPIRY_TTL)
+    wait_served(c, ca, token, receipt, table, before, EXPIRY_DELIVERY_WAIT)
     while time.monotonic() < deadline:
         status = bridge_request(c, ca, token)
         require(status.get("epoch") == receipt["epoch"], "unexpected bridge restart")
@@ -344,7 +394,10 @@ def automatic_test(c, ca, token, table, target):
         raise PreflightError("automatic message expiry not observed")
     results.append(observe_native(c, ca, token, table, target, "AFTER AUTOMATIC EXPIRY", status))
     say("=== NATIVE ROUTING EVIDENCE ===")
-    say("All three idle windows: " + ("PASS" if all(results) else "INCONCLUSIVE"))
+    say("All three idle windows, native routing: " +
+        ("PASS" if all(routing for routing, _ in results) else "INCONCLUSIVE"))
+    say("All three idle windows, HTTP success: " +
+        ("PASS" if all(http for _, http in results) else "INCONCLUSIVE"))
     say("HTTP success does not establish that any nearby aircraft were in the response.")
 
 
@@ -387,12 +440,12 @@ def parse_packet_metadata(output):
             for ts, src, sport, dst, dport in regex.findall(output)]
 
 
-def passive_capture(item):
+def passive_capture(item, seconds=PASSIVE_SECONDS):
     name, filt = item
     limit = 500
     try:
         result = cmd("tcpdump", "-p", "-nn", "-q", "-tt", "-l", "-i", INTERFACE,
-                     "-s", "128", "-c", str(limit), filt, timeout=PASSIVE_SECONDS,
+                     "-s", "128", "-c", str(limit), filt, timeout=seconds,
                      check=False)
         require(result.returncode == 0, f"passive capture failed: {name}")
         output = result.stdout
@@ -402,6 +455,11 @@ def passive_capture(item):
     if len(packets) >= limit:
         say(f"Capture reached packet limit: {name} (counts are lower bounds)")
     return name, packets
+
+
+def capture_window(filters, seconds):
+    with ThreadPoolExecutor(max_workers=len(filters)) as pool:
+        return dict(pool.map(lambda item: passive_capture(item, seconds), filters.items()))
 
 
 def passive_summary(captures, device):
@@ -446,6 +504,14 @@ def passive_summary(captures, device):
     say("Raw packet contents, addresses, URLs and port numbers printed: NONE")
 
 
+def verify_passive_filters(filters):
+    for name, filt in filters.items():
+        result = cmd("tcpdump", "-p", "-i", INTERFACE, "-s", "128", "-d", filt,
+                     check=False, timeout=5)
+        require(result.returncode == 0, f"passive filter check failed: {name}")
+    say("Metadata-only capture filters: PASS")
+
+
 def passive_only():
     require(not any(t.startswith("flightwall_lab_") for t in tables()), "existing test route found")
     ips = json.loads(cmd("ip", "-j", "-4", "addr", "show", "dev", INTERFACE).stdout)
@@ -456,15 +522,10 @@ def passive_only():
     say(f"Observing only the enrolled device for {PASSIVE_SECONDS} seconds.")
     say("No bridge startup, firewall changes, HA actions or capture files.")
     filters = passive_filters(DEVICE)
-    for name, filt in filters.items():
-        result = cmd("tcpdump", "-p", "-i", INTERFACE, "-s", "128", "-d", filt,
-                     check=False, timeout=5)
-        require(result.returncode == 0, f"passive filter check failed: {name}")
-    say("Metadata-only capture filters: PASS")
+    verify_passive_filters(filters)
     # Each bounded tcpdump instance prints packet summaries only; distinct BPF
     # classes avoid ever reading or displaying HTTP headers/body/token content.
-    with ThreadPoolExecutor(max_workers=len(filters)) as pool:
-        captures = dict(pool.map(passive_capture, filters.items()))
+    captures = capture_window(filters, PASSIVE_SECONDS)
     passive_summary(captures, DEVICE)
     say("Network configuration unchanged.")
 
@@ -568,12 +629,14 @@ def main():
     if a.automatic:
         table = "flightwall_lab_" + ident
         require(table not in tables(), "diagnostic table name already in use")
-        config = SimpleNamespace(destinations=(target,), device=DEVICE, interface=INTERFACE)
+        config = SimpleNamespace(destinations=(target,), device=DEVICE, interface=INTERFACE,
+                                 listener=LISTENER, device_port=c["device_port"])
         # Check support on the actual gateway before starting a bridge or
         # adding any rule; this invocation only validates an atomic batch.
         cmd(NFT, "-c", "-f", "-", data=f"create table ip {table}\n" +
             observer_batch(table, config))
         say("Scoped diagnostic counter rules (check only): PASS")
+        verify_passive_filters(passive_filters(DEVICE))
     # Root-owned staging; original container, configuration, CA, and HA enrollment untouched.
     root = Path(tempfile.mkdtemp(prefix="flightwall-on-demand.", dir="/run"))
     unit = "flightwall-on-demand-" + ident
