@@ -16,7 +16,7 @@ Tested device: stock FlightWall Mini firmware 4.2.6, app 5.2.0, one owner-author
 | Track | Physically verified, numeric | `trk` deg → whole degrees. |
 | Vertical rate | Physically verified, numeric | `vr` m/s → whole signed fpm. |
 | Empty slots, same field repeated | Physically verified | Firmware layout controls geometry and aliasing; blank value handling distinct from Empty slot. |
-| No Logo geometry | Physically verified | Three full rows (1, 3, 4), two split rows (2, 5); app reports 10 chars per row-2 half. |
+| No Logo geometry | Physically verified | Three full rows (1, 3, 4), two split rows (2, 5); app reports 10 chars per row-2 half and the owner confirms 20 chars per full-width row. |
 | Default logo geometry | Physically verified for tested mappings | Logo beside upper rows, full-width lower rows; not exhaustive across all presets/fields. |
 | Other layout presets | Unverified | No general claim about Technical or other models. |
 | Independent synthetic response | Physically verified | Complete local record with known schema and omitted opaque metadata rendered. No raw captures required; minimal schema and all session compatibility unknown. |
@@ -34,7 +34,7 @@ Tested device: stock FlightWall Mini firmware 4.2.6, app 5.2.0, one owner-author
 | Dynamic TTL / disconnected behavior | Unverified | State engine expiry, stale cache while disconnected, restart and API-driven clear require tests. Clear does not itself restore stock flights. |
 | Reversible temporary routing | Verified in lab | Time-bounded device-scoped redirect and cleanup, normal flight tracking resumed; production provisioning and unrelated-client isolation not yet accepted. |
 
-| Three-line local No Logo profile | Physically verified | Fixed HOME ASSISTANT headline, 16-character origin and aircraft-name lines fully visible, both split rows empty. Empty aircraft name displays N/A; single ASCII space intentionally blanks row 4. |
+| Three-line local No Logo profile | Physically verified | Fixed HOME ASSISTANT headline, 16-character origin and aircraft-name lines fully visible, both split rows empty. App declares 20-character full rows; prior origin example rendered 20, aircraft-name 20-character physical boundary remains a release acceptance check. Empty aircraft name displays N/A; single ASCII space intentionally blanks row 4. |
 
 ## Minimum initial profile and outstanding acceptance
 
