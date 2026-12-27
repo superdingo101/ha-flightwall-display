@@ -1,6 +1,6 @@
 # Stock FlightWall Mini — protocol observations
 
-Status: experimental, one owner-authorized Mini with stock firmware; not a supported public vendor API. Evidence is dated 2026-12-26. No production payloads, device identifiers, credentials, private locations, vendor assets, or photographs from a private home are included. The device/app firmware version matrix and further acceptance tests remain outstanding.
+Status: experimental, one owner-authorized Mini with stock firmware; not a supported public vendor API. Evidence is dated 2026-12-26. No production payloads, device identifiers, credentials, private locations, vendor assets, or photographs from a private home are included. Tested device: FlightWall Mini, stock firmware 4.2.6, mobile app 5.2.0 (owner-confirmed System screen). Other model/firmware/app combinations and further acceptance tests remain outstanding.
 
 ## Physical rendering
 
@@ -97,6 +97,11 @@ Earlier observations: 27 captured successful responses yielded 88 records and se
 - **Single-field stock-logo selection:** four independent, visibly labeled synthetic records with fresh local identity placeholders tested all three airline identifier fields populated, then each field populated individually with the same observed carrier code. ALL THREE and AL_CODE showed the existing multicolor airline graphic; AL_OP and AL_PAINT each showed the generic aircraft silhouette. One control and eight probes were served, with rollback verification passed. This demonstrates that `al_code` alone is sufficient for selection of the tested existing graphic in this firmware/preset, and neither `al_op` nor `al_paint` alone is sufficient with the tested value. It does not establish precedence for conflicting values, general code acceptance, dynamic graphic replacement for a reused identity, asset download behavior or custom image support. No proprietary art, private capture or real aircraft record is distributed.
 
 - **Multiple stock logos and unknown-code fallback:** independent labeled synthetic records using only `al_code` selected the matching existing color graphics for two observed carrier codes (`AAL`, `UAL`); the experimental `ZZZ` value rendered the generic aircraft silhouette. The simultaneous bounded passive capture contained 78 outbound packets, zero kernel drops, readable HTTP requests only to `/v2/flights`, and zero outbound TCP/UDP port 443 packets. One control and eight probes were served; rollback passed. No per-logo transfer or fallback-related asset lookup was observed in this sample, supporting local availability of the tested artwork (embedded or cached, not distinguished). No inference of arbitrary code recognition, modifiable storage, custom-image input or text-color control. Investigate the authorized app settings/configuration mechanism before attempting further graphic capability tests; do not invent undocumented graphic fields or manipulate encrypted startup traffic.
+
+## App configuration baseline
+
+- On mobile app 5.2.0 with stock Mini firmware 4.2.6, the owner found no font, text-size or color controls in the app. The System screen offers a direct-connect workflow for Wi-Fi changes and factory reset; these controls were not exercised. This is an observed UI limitation, not proof that the hardware or firmware cannot render other styles. Existing airline graphics demonstrate multicolor rendering, not per-field text-color or custom-image capabilities.
+- Next: passively observe a reversible ordinary display-speed setting change and restoration to characterize the authorized configuration path. Do not alter encrypted traffic, probe paid features or change device enrollment. Keep the original display configuration intact. Custom typography, text colors, user-authored graphics and MDI icons remain capability-gated.
 
 ## Still open
 
