@@ -126,6 +126,18 @@ This verifies an explicit empty-response path for clearing current displayed con
 
 The photographed logo-bearing layout also rendered native combined numeric labels (`Alt:3.3kft,Spd:224mph` and `Trk:0deg,Vr:0fpm`), the generic aircraft silhouette and the composed route. Zero vertical rate was shown without a sign in this layout. The selected preset name was not explicitly confirmed. In particular, this test did not exercise the proposed three-line No Logo profile with empty split rows.
 
+## Conservative local text profile and blank lines
+
+On Mini 4.2.6 / app 5.2.0, configure No Logo: row 1 Airline, both row 2 slots Empty, row 3 Origin, row 4 Aircraft type, both row 5 slots Empty. Three synthetic records used a fixed `HOME ASSISTANT` headline and the following two message fields:
+
+| `orig` | `ac_name` | Physical result |
+| --- | --- | --- |
+| `GARAGE IS CLOSED` (16 chars) | `0123456789ABCDEF` (16 chars) | Both lines fully visible; both split rows blank |
+| `EMPTY LINE TEST` | empty string | Row 4 displayed firmware fallback `N/A` |
+| `SPACE LINE TEST` | a single ASCII space | Row 4 visually blank |
+
+All three photographed screens had the intended fixed title and no logo. One control and eight probe responses were served at roughly ten-second intervals; the scoped 90-second test and cleanup passed. No real aircraft records or opaque metadata used. For this profile only, encode an omitted optional second line as a single ASCII space, not an empty string. The initial prototype conservatively limits each nonblank message line to at most 16 uppercase Latin letters, digits and spaces, based on observed samples; this is a chosen validation bound, not a complete per-glyph or maximum-width characterization. Other fields and layouts may have different fallback/width behavior. The actual bridge API, dynamic replacement, expiration, device disconnect/cache behavior, long-run reliability and production enrollment are not proven by these fixtures.
+
 ## Still open
 
 - Cold start without ordinary vendor connectivity, factory provisioning, and the cause of the approximately two-minute reconnection interval remain unknown. The configured device cold-started successfully with local-only generated responses on the flight path, while other normal connectivity remained available.
