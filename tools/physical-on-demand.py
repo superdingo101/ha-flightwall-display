@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Owner-run, bounded physical acceptance on an explicitly enrolled lab gateway."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import http.client
 import ipaddress
@@ -14,6 +15,7 @@ import signal
 import socket
 import ssl
 import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -346,6 +348,127 @@ def automatic_test(c, ca, token, table, target):
     say("HTTP success does not establish that any nearby aircraft were in the response.")
 
 
+PASSIVE_SECONDS = 55
+
+
+def passive_filters(device):
+    """Only inspect fixed protocol markers in the kernel; emit packet metadata."""
+    offset = "((tcp[12] & 0xf0) >> 2)"
+    prefix = b"POST /v2/flights "
+    post = " and ".join(
+        [f"tcp[{offset}+{i}:4] = 0x{prefix[i:i+4].hex()}" for i in (0, 4, 8, 12)]
+        + [f"tcp[{offset}+16:1] = 0x{prefix[16]:02x}"]
+    )
+    outbound = f"ip and src host {device} and tcp dst port 80"
+    inbound = f"ip and dst host {device} and tcp src port 80"
+    response = (f"{inbound} and tcp[{offset}:4] = 0x48545450 and "
+                f"tcp[{offset}+8:1] = 0x20")
+    return {
+        "posts": f"{outbound} and {post}",
+        "syn": f"{outbound} and (tcp[13] & 0x12) = 0x02",
+        "response_data": (
+            f"{inbound} and ip[2:2] > (((ip[0] & 0x0f) << 2) + {offset})"
+        ),
+        "http": response,
+        **{f"http_{digit}xx": f"{response} and tcp[{offset}+9:1] = 0x{ord(digit):02x}"
+           for digit in "2345"},
+    }
+
+
+def parse_packet_metadata(output):
+    # tcpdump -tt -nn -q: time IP a.b.c.d.port > w.x.y.z.port: tcp length
+    # Never emit endpoint addresses, ports, sequence numbers or packet output.
+    if isinstance(output, bytes):
+        output = output.decode("ascii", errors="replace")
+    regex = re.compile(
+        r"^(\d+\.\d+)\s+IP\s+((?:\d{1,3}\.){3}\d{1,3})\.(\d+)"
+        r"\s+>\s+((?:\d{1,3}\.){3}\d{1,3})\.(\d+):", re.MULTILINE)
+    return [(float(ts), src, int(sport), dst, int(dport))
+            for ts, src, sport, dst, dport in regex.findall(output)]
+
+
+def passive_capture(item):
+    name, filt = item
+    limit = 500
+    try:
+        result = cmd("tcpdump", "-p", "-nn", "-q", "-tt", "-l", "-i", INTERFACE,
+                     "-s", "128", "-c", str(limit), filt, timeout=PASSIVE_SECONDS,
+                     check=False)
+        require(result.returncode == 0, f"passive capture failed: {name}")
+        output = result.stdout
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout or b""
+    packets = parse_packet_metadata(output)
+    if len(packets) >= limit:
+        say(f"Capture reached packet limit: {name} (counts are lower bounds)")
+    return name, packets
+
+
+def passive_summary(captures, device):
+    posts = [p for p in captures["posts"] if p[1] == device and p[4] == 80
+             and ipaddress.IPv4Address(p[3]).is_global
+             and not ipaddress.IPv4Address(p[3]).is_multicast]
+    endpoints = sorted({p[3] for p in posts})
+    say("=== PASSIVE POLL AND CONNECTION SUMMARY ===")
+    say(f"Matching flight POST packets: {len(posts)}")
+    say(f"Distinct public destinations for matching POSTs: {len(endpoints)}")
+    for i, endpoint in enumerate(endpoints, 1):
+        req = sorted(p for p in posts if p[3] == endpoint)
+        ports = {p[2] for p in req}
+        syn = [p for p in captures["syn"]
+               if p[1] == device and p[3] == endpoint and p[2] in ports]
+        same_flow_pairs = 0
+        for port in ports:
+            times = [p[0] for p in req if p[2] == port]
+            starts = [p[0] for p in syn if p[2] == port]
+            same_flow_pairs += sum(b - a >= 1 and not any(a < t <= b for t in starts)
+                                   for a, b in zip(times, times[1:]))
+        intervals = [b[0] - a[0] for a, b in zip(req, req[1:]) if b[0] > a[0]]
+        def incoming(key):
+            return sum(p[1] == endpoint and p[2] == 80 and p[3] == device and p[4] in ports
+                       for p in captures[key])
+        say(f"Endpoint {i} (address withheld):")
+        say(f"  POST packets: {len(req)}")
+        say(f"  Distinct client TCP ports: {len(ports)}")
+        say(f"  New connection SYN packets on those ports: {len(syn)}")
+        say(f"  Repeated POST pairs on same port without intervening SYN: {same_flow_pairs}")
+        if intervals:
+            say("  POST intervals min/median/max (seconds): "
+                f"{min(intervals):.1f}/{statistics.median(intervals):.1f}/{max(intervals):.1f}")
+        say(f"  Incoming TCP payload packets: {incoming('response_data')}")
+        say(f"  Detectable HTTP status packets: {incoming('http')}")
+        say("  HTTP classes 2xx/3xx/4xx/5xx: " +
+            "/".join(str(incoming(f"http_{digit}xx")) for digit in "2345"))
+    if not endpoints:
+        say("No matching public flight POSTs observed; traffic state is inconclusive.")
+    say("Repeated POSTs may represent connection reuse or retransmission.")
+    say("Status markers split across TCP segments are not counted.")
+    say("Raw packet contents, addresses, URLs and port numbers printed: NONE")
+
+
+def passive_only():
+    require(not any(t.startswith("flightwall_lab_") for t in tables()), "existing test route found")
+    ips = json.loads(cmd("ip", "-j", "-4", "addr", "show", "dev", INTERFACE).stdout)
+    require(len(ips) == 1 and "UP" in ips[0]["flags"] and
+            any(y["local"] == LISTENER for y in ips[0].get("addr_info", [])),
+            "device ingress address changed")
+    say("=== READ-ONLY DEVICE TRAFFIC DIAGNOSTIC ===")
+    say(f"Observing only the enrolled device for {PASSIVE_SECONDS} seconds.")
+    say("No bridge startup, firewall changes, HA actions or capture files.")
+    filters = passive_filters(DEVICE)
+    for name, filt in filters.items():
+        result = cmd("tcpdump", "-p", "-i", INTERFACE, "-s", "128", "-d", filt,
+                     check=False, timeout=5)
+        require(result.returncode == 0, f"passive filter check failed: {name}")
+    say("Metadata-only capture filters: PASS")
+    # Each bounded tcpdump instance prints packet summaries only; distinct BPF
+    # classes avoid ever reading or displaying HTTP headers/body/token content.
+    with ThreadPoolExecutor(max_workers=len(filters)) as pool:
+        captures = dict(pool.map(passive_capture, filters.items()))
+    passive_summary(captures, DEVICE)
+    say("Network configuration unchanged.")
+
+
 def main():
     global OLD, MOUNT, DEVICE, LISTENER, CONTROL, INTERFACE
     ap = argparse.ArgumentParser(description=__doc__)
@@ -356,7 +479,9 @@ def main():
     ap.add_argument("--listener", required=True)
     ap.add_argument("--control", required=True)
     ap.add_argument("--interface", required=True)
-    ap.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
+    modes.add_argument("--passive-only", action="store_true", help="read-only poll cadence and connection investigation")
     a = ap.parse_args()
     require(socket.gethostname().split(".")[0].lower() == a.host.lower(), "wrong gateway host")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", a.existing_container)
@@ -372,6 +497,9 @@ def main():
     DEVICE, LISTENER, CONTROL = map(scoped_ip, (a.device, a.listener, a.control))
     require(DEVICE not in (LISTENER, CONTROL), "device and gateway must differ")
     require(os.geteuid() == 0, "run with sudo")
+    if a.passive_only:
+        passive_only()
+        return
     require(MOUNT.is_dir(), "existing bridge configuration not found")
     old = json.loads(cmd("docker", "inspect", OLD).stdout)[0]
     require(not old["State"]["Running"] and old["HostConfig"]["NetworkMode"] == "host",
