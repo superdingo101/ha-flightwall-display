@@ -174,11 +174,12 @@ class LauncherTests(unittest.TestCase):
 
     def test_observer_only_scoped_forward_counters(self):
         from types import SimpleNamespace
-        cfg = SimpleNamespace(destinations=("93.184.216.34",), device="10.0.0.2", interface="wlan0")
+        cfg = SimpleNamespace(destinations=("93.184.216.34",), device="10.0.0.2", interface="wlan0", listener="10.0.0.1", device_port=18080)
         batch = lab.observer_batch("flightwall_lab_0123456789abcdef", cfg)
         self.assertIn('iifname "wlan0" ip saddr 10.0.0.2 ip daddr 93.184.216.34 tcp dport 80 counter name native_to_api', batch)
         self.assertIn('oifname "wlan0" ip saddr 93.184.216.34 ip daddr 10.0.0.2 tcp sport 80 counter name native_from_api', batch)
-        for forbidden in ("dnat", "snat", "drop", "redirect", "flush", "delete"):
+        self.assertIn('iifname "wlan0" ip saddr 10.0.0.2 ip daddr 10.0.0.1 tcp dport 18080 ct status dnat counter name local_input', batch)
+        for forbidden in ("dnat to", "snat", "drop", "redirect", "flush", "delete"):
             self.assertNotIn(forbidden, batch)
         with self.assertRaises(lab.PreflightError):
             lab.observer_batch("unused", SimpleNamespace(destinations=("1.1.1.1","8.8.8.8")))
@@ -188,38 +189,64 @@ class LauncherTests(unittest.TestCase):
             raw = {"nftables": [
                 {"counter":{"name":"native_to_api","packets":5}},
                 {"counter":{"name":"native_from_api","packets":8}},
+                {"counter":{"name":"local_input","packets":0}},
                 {"set":{"name":"active_targets","elem":elems}},
             ]}
             with patch.object(lab,"cmd",return_value=subprocess.CompletedProcess([],0,json.dumps(raw),"")):
-                self.assertEqual(lab.observations("unused"),(bool(elems),{"native_to_api":5,"native_from_api":8}))
+                self.assertEqual(lab.observations("unused"),(bool(elems),{"native_to_api":5,"native_from_api":8,"local_input":0}))
 
-    def test_http_capture_metadata_only_and_timeout_partial(self):
-        line = "12:00 IP 93.184.216.34.80 > 10.0.0.2.1234: tcp 128\n"
-        with patch.object(lab,"cmd",return_value=subprocess.CompletedProcess([],0,line*2,"")) as run:
-            self.assertEqual(lab.observe_http_ok("93.184.216.34"),2)
-            args = run.call_args.args
-            self.assertNotIn("-w", args)
-            self.assertIn("src host 93.184.216.34 and dst host 10.0.0.2",args[-1])
-            self.assertIn("0x20323030",args[-1])
-        with patch.object(lab,"cmd",side_effect=subprocess.TimeoutExpired("tcpdump",30,output=line.encode())):
-            self.assertEqual(lab.observe_http_ok("93.184.216.34"),1)
-        with patch.object(lab,"cmd",side_effect=subprocess.TimeoutExpired("tcpdump",30)):
-            self.assertEqual(lab.observe_http_ok("93.184.216.34"),0)
+    def test_correlate_native_requires_matching_endpoint_port_and_order(self):
+        device, endpoint = "10.0.0.2", "93.184.216.34"
+        captures = {k: [] for k in lab.passive_filters(device)}
+        captures["posts"] = [(10,device,1234,endpoint,80),
+                             (10,device,4321,"8.8.8.8",80)]
+        good = (11,endpoint,80,device,1234)
+        captures["response_data"] = [good, (9,endpoint,80,device,1234),
+                                     (11,endpoint,80,device,9999),
+                                     (11,"8.8.8.8",80,device,4321)]
+        captures["http_2xx"] = [good]
+        captures["http_5xx"] = [(9,endpoint,80,device,1234)]
+        self.assertEqual(lab.correlate_native(captures,device,endpoint),
+            {"posts":1,"response_data":1,"http_2xx":1,"http_3xx":0,"http_4xx":0,"http_5xx":0})
 
-    def test_native_evidence_requires_both_directions_success_and_no_local_delivery(self):
+    def test_native_evidence_requires_both_directions_and_no_local_delivery(self):
         start = {"last_served_revision":4}
-        base = {"native_to_api":5,"native_from_api":5}
+        def counters(out=5, inc=5, local=0):
+            return {"native_to_api":out,"native_from_api":inc,"local_input":local}
         cases = [
-            (False, {"native_to_api":10,"native_from_api":10}, 1, start, True),
-            (False, {"native_to_api":5,"native_from_api":10}, 1, start, False),
-            (False, {"native_to_api":10,"native_from_api":5}, 1, start, False),
-            (False, {"native_to_api":10,"native_from_api":10}, 0, start, False),
-            (False, {"native_to_api":10,"native_from_api":10}, 1, {"last_served_revision":5}, False),
-            (True, {"native_to_api":10,"native_from_api":10}, 1, start, False),
+            (False,counters(10,10),1,1,start,(True,True)),
+            (False,counters(10,10),1,0,start,(True,False)),
+            (False,counters(5,10),1,1,start,(False,False)),
+            (False,counters(10,5),1,1,start,(False,False)),
+            (False,counters(10,10),0,0,start,(False,False)),
+            (False,counters(10,10,1),1,1,start,(False,False)),
+            (False,counters(10,10),1,1,{"last_served_revision":5},(False,False)),
+            (True,counters(10,10),1,1,start,(False,False)),
         ]
-        for active, after, count, finish, expected in cases:
-            with self.subTest(after=after,count=count,finish=finish,active=active), patch.object(lab.time,"sleep"), patch.object(lab,"say"), patch.object(lab,"idle_status",side_effect=[start,finish]), patch.object(lab,"observations",side_effect=[(False,base),(active,after)]), patch.object(lab,"observe_http_ok",return_value=count):
+        for active,after,responses,success,finish,expected in cases:
+            evidence = dict(posts=1,response_data=responses,http_2xx=success,http_3xx=0,http_4xx=0,http_5xx=0)
+            with self.subTest(after=after,responses=responses,success=success,active=active), patch.object(lab.time,"sleep"), patch.object(lab,"say"), patch.object(lab,"idle_status",side_effect=[start,finish]), patch.object(lab,"observations",side_effect=[(False,counters()),(active,after)]), patch.object(lab,"capture_window") as capture, patch.object(lab,"correlate_native",return_value=evidence):
                 self.assertEqual(lab.observe_native({},None,"invented","unused","93.184.216.34","TEST",{}),expected)
+                self.assertEqual(capture.call_args.args[1],35)
+
+    def test_delivery_can_arrive_after_previous_20_second_deadline(self):
+        for delivered in (True,False):
+            clock = [0]
+            receipt = {"epoch":"test-epoch","revision":1}
+            def status(*args):
+                return {**receipt,"desired_state":"message","last_served_revision":1 if delivered and clock[0]>=25 else None}
+            before = dict(native_to_api=5,native_from_api=5,local_input=0)
+            after = dict(native_to_api=5,native_from_api=5,local_input=7 if delivered else 0)
+            with self.subTest(delivered=delivered), patch.object(lab.time,"monotonic",side_effect=lambda:clock[0]), patch.object(lab.time,"sleep",side_effect=lambda n:clock.__setitem__(0,clock[0]+n)), patch.object(lab,"bridge_request",side_effect=status), patch.object(lab,"observations",return_value=(True,after)), patch.object(lab,"say") as say:
+                if delivered:
+                    lab.wait_served({},None,"invented",receipt,"unused",before,45)
+                    self.assertEqual(clock[0],25)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.wait_served({},None,"invented",receipt,"unused",before,45)
+                    self.assertEqual(clock[0],45)
+                report="\n".join(call.args[0] for call in say.call_args_list)
+                self.assertIn(f"Delivery-window redirected INPUT packets: {after['local_input']}",report)
 
     def test_mutate_optimistic_revision_and_explicit_short_ttl(self):
         base = {"epoch":"00000000-0000-4000-8000-000000000000","revision":4}
@@ -239,12 +266,14 @@ class LauncherTests(unittest.TestCase):
         s0, s1, s2, s3, s4 = state(0),state(1,"message"),state(2),state(3,"message"),state(4)
         # API GET initial, before clear, expiry observed. Other status
         # calls are represented by the idle_status and wait_served mocks.
-        with patch.object(lab,"bridge_request",side_effect=[s0,s1,s4]), patch.object(lab,"idle_status",side_effect=[s0,s2]), patch.object(lab,"mutate",side_effect=[s1,s2,s3]) as change, patch.object(lab,"wait_served") as served, patch.object(lab,"observe_native",return_value=True) as native, patch.object(lab.time,"sleep"), patch.object(lab,"say"):
+        with patch.object(lab,"bridge_request",side_effect=[s0,s1,s4]), patch.object(lab,"idle_status",side_effect=[s0,s2]), patch.object(lab,"mutate",side_effect=[s1,s2,s3]) as change, patch.object(lab,"wait_served") as served, patch.object(lab,"observe_native",return_value=(True,True)) as native, patch.object(lab,"observations",return_value=(False,{})), patch.object(lab.time,"sleep") as sleep, patch.object(lab,"say"):
             lab.automatic_test({},None,"invented","unused","93.184.216.34")
         self.assertEqual([call.args[4] for call in change.call_args_list],["PUT","DELETE","PUT"])
-        self.assertEqual(change.call_args_list[0].kwargs["ttl_seconds"],45)
-        self.assertEqual(change.call_args_list[2].kwargs["ttl_seconds"],25)
+        self.assertEqual(change.call_args_list[0].kwargs["ttl_seconds"],60)
+        self.assertEqual(change.call_args_list[2].kwargs["ttl_seconds"],45)
         self.assertEqual(served.call_count,2)
+        self.assertEqual([call.args[-1] for call in served.call_args_list],[45,40])
+        sleep.assert_called_once_with(10)
         self.assertEqual([call.args[5] for call in native.call_args_list],["BASELINE","AFTER EXPLICIT CLEAR","AFTER AUTOMATIC EXPIRY"])
 
     def test_passive_filters_scoped_and_status_classes(self):
