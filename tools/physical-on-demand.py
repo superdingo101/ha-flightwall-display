@@ -36,6 +36,8 @@ CLEAR_VISIBLE_HOLD = 10
 EXPIRY_TTL = 45
 EXPIRY_DELIVERY_WAIT = 40
 NATIVE_CHECK_SECONDS = 35
+RECOVERY_CAPTURE_SECONDS = 150
+POST_CLEANUP_SECONDS = 55
 COUNTER_NAMES = {"native_to_api", "native_from_api", "local_input"}
 NFT = "/usr/sbin/nft"
 
@@ -361,6 +363,7 @@ def automatic_test(c, ca, token, table, target):
     say("Watch the display. This test sends two labeled synthetic messages.")
     status = bridge_request(c, ca, token)
     results = [observe_native(c, ca, token, table, target, "BASELINE", status)]
+    require(results[0][0], "native baseline not established; no message sent")
     status = idle_status(c, ca, token, status)
     say(f"=== CLEAR TEST MESSAGE (up to {CLEAR_DELIVERY_WAIT}s to catch a poll; clear {CLEAR_VISIBLE_HOLD}s after delivery) ===")
     _, before = observations(table)
@@ -375,6 +378,7 @@ def automatic_test(c, ca, token, table, target):
             "clear-test message already expired or changed")
     cleared = mutate(c, ca, token, status, "DELETE")
     results.append(observe_native(c, ca, token, table, target, "AFTER EXPLICIT CLEAR", cleared))
+    require(results[-1][0], "native recovery not established; expiry test deferred")
     status = idle_status(c, ca, token, cleared)
     say(f"=== EXPIRY TEST MESSAGE ({EXPIRY_TTL}-second total lifetime) ===")
     _, before = observations(table)
@@ -399,6 +403,143 @@ def automatic_test(c, ca, token, table, target):
     say("All three idle windows, HTTP success: " +
         ("PASS" if all(http for _, http in results) else "INCONCLUSIVE"))
     say("HTTP success does not establish that any nearby aircraft were in the response.")
+
+
+def recovery_filters(device):
+    """Only packet summaries for the enrolled device, including other web endpoints."""
+    filters = passive_filters(device)
+    web80 = f"ip and host {device} and tcp port 80"
+    filters.update({
+        "tcp80": web80,
+        "tcp443": f"ip and host {device} and tcp port 443",
+        "fin": f"{web80} and (tcp[13] & 0x01) != 0",
+        "rst": f"{web80} and (tcp[13] & 0x04) != 0",
+    })
+    return filters
+
+
+def recovery_phase(captures, device, target, begin, end, name):
+    """Report no addresses, merely counts, with explicit phase boundaries."""
+    window = {k: [p for p in v if begin <= p[0] < end] for k, v in captures.items()}
+    outbound = [p for p in window["tcp80"] if p[1] == device and p[4] == 80]
+    inbound = [p for p in window["tcp80"] if p[3] == device and p[2] == 80]
+    posts = [p for p in window["posts"] if p[1] == device and p[4] == 80]
+    evidence = correlate_native(window, device, target)
+    other = [p for p in posts if p[3] != target]
+    say(f"=== {name} ===")
+    say(f"Observation window: {end-begin:.1f}s")
+    say(f"All outbound TCP80 packets: {len(outbound)}")
+    say(f"All incoming TCP80 packets: {len(inbound)}")
+    say(f"Outbound TCP80 packets to enrolled API target: {sum(p[3] == target for p in outbound)}")
+    say(f"Outbound TCP80 packets to other destinations: {sum(p[3] != target for p in outbound)}")
+    say(f"New TCP80 connection SYN packets: {len(window['syn'])}")
+    say(f"Flight POST packets to enrolled API target: {evidence['posts']}")
+    say(f"Flight POST packets to other destinations: {len(other)}")
+    say(f"Distinct other flight POST destinations: {len({p[3] for p in other})}")
+    say(f"TCP80 FIN packets: {len(window['fin'])}")
+    say(f"TCP80 RST packets: {len(window['rst'])}")
+    say(f"TCP443 packets, both directions: {len(window['tcp443'])}")
+    say(f"Matched API response payload packets: {evidence['response_data']}")
+    say("Matched API HTTP classes 2xx/3xx/4xx/5xx: " +
+        "/".join(str(evidence[f"http_{digit}xx"]) for digit in "2345"))
+    # A local NAT reply appears as the public API on the device-facing wire;
+    # only the separate idle forwarding counters can prove native routing.
+    return evidence
+
+
+def recovery_test(c, ca, token, table, target):
+    say("=== SINGLE MESSAGE RECOVERY TEST; DO NOT RUN THE HA SCRIPT ===")
+    status = bridge_request(c, ca, token)
+    native, _ = observe_native(c, ca, token, table, target, "BASELINE", status)
+    require(native, "native baseline not established; no message sent")
+    status = idle_status(c, ca, token, status)
+    filters = recovery_filters(DEVICE)
+    say(f"Continuous metadata-only observation for {RECOVERY_CAPTURE_SECONDS}s")
+    say("Only one message will be sent. Watch for RECOVERY TEST.")
+    pool = ThreadPoolExecutor(max_workers=1)
+    started = time.time()
+    start_mono = time.monotonic()
+    capture = pool.submit(capture_window, filters, RECOVERY_CAPTURE_SECONDS)
+    try:
+        # Start capture processes before the message can change routing.
+        time.sleep(2)
+        before_time = time.time()
+        _, before = observations(table)
+        receipt = mutate(c, ca, token, status, "PUT", line1="RECOVERY TEST",
+                         line2="AUTO RESTORE", ttl_seconds=CLEAR_TTL)
+        wait_served(c, ca, token, receipt, table, before, CLEAR_DELIVERY_WAIT)
+        delivered = time.time()
+        time.sleep(CLEAR_VISIBLE_HOLD)
+        current = bridge_request(c, ca, token)
+        require(current.get("desired_state") == "message" and
+                current.get("epoch") == receipt["epoch"] and
+                current.get("revision") == receipt["revision"],
+                "message already expired or changed")
+        clear_started = time.time()
+        cleared = mutate(c, ca, token, current, "DELETE")
+        say("Explicit clear accepted. No second message will be sent.")
+        time.sleep(7)
+        idle_begin = time.time()
+        active, idle_before = observations(table)
+        require(not active, "temporary diversion is still active after clear")
+        idle = idle_status(c, ca, token, cleared)
+        say("Temporary diversion inactive: PASS")
+        # Keep observing without sending messages or resetting connections.
+        # The bounded capture began before message delivery.
+        while not capture.done():
+            remaining = max(0, int(RECOVERY_CAPTURE_SECONDS - (time.monotonic()-start_mono)))
+            say(f"Observing recovery; approximately {remaining}s left")
+            try:
+                capture.result(timeout=10)
+            except TimeoutError:
+                continue
+        captures = capture.result()
+        ended = time.time()
+        active, idle_after = observations(table)
+        finish = idle_status(c, ca, token, cleared)
+        phases = [
+            (started, before_time, "BEFORE MESSAGE"),
+            (before_time, delivered, "DELIVERY"),
+            (delivered, clear_started, "AFTER DELIVERY, BEFORE CLEAR"),
+            (clear_started, idle_begin, "FIRST 7 SECONDS AFTER CLEAR"),
+            (idle_begin, ended, "IDLE RECOVERY"),
+        ]
+        evidence = {}
+        for begin, end, name in phases:
+            evidence = recovery_phase(captures, DEVICE, target, begin, end, name)
+        deltas = counter_delta(idle_before, idle_after)
+        say(f"Idle native outbound packets: {deltas['native_to_api']}")
+        say(f"Idle native inbound packets: {deltas['native_from_api']}")
+        say(f"Idle redirected INPUT packets: {deltas['local_input']}")
+        unchanged = idle.get("last_served_revision") == finish.get("last_served_revision")
+        say("Idle local delivery unchanged: " + ("YES" if unchanged else "NO"))
+        bounded = all(len(packets) < 500 for packets in captures.values())
+        passed = (bounded and not active and unchanged and deltas["local_input"] == 0
+                  and deltas["native_to_api"] > 0 and deltas["native_from_api"] > 0
+                  and evidence["posts"] > 0 and evidence["response_data"] > 0)
+        say("IDLE RECOVERY ROUTING: " + ("PASS" if passed else "INCONCLUSIVE"))
+        say("IDLE RECOVERY HTTP SUCCESS: " +
+            ("PASS" if passed and evidence["http_2xx"] else "INCONCLUSIVE"))
+        say("Expiry test deferred until recovery is understood.")
+    finally:
+        # Never wait for observer threads before the outer finally restores
+        # routing. The observers themselves are bounded and read-only.
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def post_cleanup_recovery(target):
+    say(f"=== READ-ONLY OBSERVATION AFTER VERIFIED CLEANUP ({POST_CLEANUP_SECONDS}s) ===")
+    require(not any(t.startswith("flightwall_lab_") for t in tables()),
+            "unexpected routing table after cleanup")
+    begin = time.time()
+    captures = capture_window(recovery_filters(DEVICE), POST_CLEANUP_SECONDS)
+    evidence = recovery_phase(captures, DEVICE, target, begin, time.time(), "POST-CLEANUP")
+    bounded = all(len(packets) < 500 for packets in captures.values())
+    say("POST-CLEANUP API EXCHANGE: " +
+        ("PASS" if bounded and evidence["posts"] and evidence["response_data"] else "INCONCLUSIVE"))
+    say("POST-CLEANUP HTTP SUCCESS: " +
+        ("PASS" if bounded and evidence["http_2xx"] else "INCONCLUSIVE"))
+    say("No network changes during post-cleanup observation.")
 
 
 PASSIVE_SECONDS = 55
@@ -542,6 +683,7 @@ def main():
     ap.add_argument("--interface", required=True)
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
+    modes.add_argument("--recovery-test", action="store_true", help="single message and continuous recovery observation")
     modes.add_argument("--passive-only", action="store_true", help="read-only poll cadence and connection investigation")
     a = ap.parse_args()
     require(socket.gethostname().split(".")[0].lower() == a.host.lower(), "wrong gateway host")
@@ -626,7 +768,7 @@ def main():
             cmd("docker", "build", "-t", image, build, timeout=600)
     target = discover_target()
     ident = secrets.token_hex(8)
-    if a.automatic:
+    if a.automatic or a.recovery_test:
         table = "flightwall_lab_" + ident
         require(table not in tables(), "diagnostic table name already in use")
         config = SimpleNamespace(destinations=(target,), device=DEVICE, interface=INTERFACE,
@@ -636,11 +778,11 @@ def main():
         cmd(NFT, "-c", "-f", "-", data=f"create table ip {table}\n" +
             observer_batch(table, config))
         say("Scoped diagnostic counter rules (check only): PASS")
-        verify_passive_filters(passive_filters(DEVICE))
+        verify_passive_filters(recovery_filters(DEVICE) if a.recovery_test else passive_filters(DEVICE))
     # Root-owned staging; original container, configuration, CA, and HA enrollment untouched.
     root = Path(tempfile.mkdtemp(prefix="flightwall-on-demand.", dir="/run"))
     unit = "flightwall-on-demand-" + ident
-    owner_write(root / "scope.json", json.dumps({"id": ident, "observe": a.automatic}))
+    owner_write(root / "scope.json", json.dumps({"id": ident, "observe": a.automatic or a.recovery_test}))
     script = root / "runner.py"
     shutil.copyfile(__file__, script)
     os.chmod(script, 0o600)
@@ -689,7 +831,7 @@ def main():
             "/usr/bin/python3", "-I", str(script), "route", str(root))
         for _ in range(10):
             if "flightwall_lab_" + ident in tables():
-                if not a.automatic:
+                if not (a.automatic or a.recovery_test):
                     break
                 try:
                     observations("flightwall_lab_" + ident)
@@ -699,7 +841,9 @@ def main():
             time.sleep(1)
         else:
             raise PreflightError("controller failed to arm")
-        if a.automatic:
+        if a.recovery_test:
+            recovery_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target)
+        elif a.automatic:
             automatic_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target)
         else:
             say("=== IDLE BASELINE: 20 SECONDS ===")
@@ -728,6 +872,8 @@ def main():
                     say(line)
         shutil.rmtree(root)
         say("Original bridge and HA enrollment preserved.")
+    if a.recovery_test:
+        post_cleanup_recovery(target)
 
 if __name__ == "__main__":
     try:
