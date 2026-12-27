@@ -1,0 +1,232 @@
+"""Adversarial local API and TLS verification with independently authored fixtures."""
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from ipaddress import IPv4Address
+import ssl
+from uuid import uuid4
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+import pytest
+import pytest_socket
+
+from custom_components.flightwall_display.client import (
+    BridgeClient, BridgeError, BridgeIncompatible, BridgeUnavailable, bridge_tls_context, normalize_endpoint,
+)
+from flightwall_bridge.server import Enrollment, make_apps
+
+TOKEN = "x" * 43
+
+
+@pytest.fixture(autouse=True)
+def loopback_only():
+    pytest_socket.enable_socket()
+    pytest_socket.socket_allow_hosts(["127.0.0.1"], allow_unix_socket=True)
+
+
+@pytest.mark.parametrize("endpoint", [
+    "http://192.168.0.1:8080", "https://8.8.8.8", "http://0.0.0.0",
+    "https://localhost", "https://user:pass@127.0.0.1", "http://127.0.0.1:",
+    "https://127.0.0.1/path", "https://127.0.0.1?", "https://127.0.0.1#",
+    "https://169.254.169.254", "https://[::1]", "http://127.0.0.1:65536",
+])
+def test_reject_unsafe_or_ambiguous_endpoint(endpoint):
+    with pytest.raises(ValueError, match="private IPv4"):
+        normalize_endpoint(endpoint)
+
+
+@pytest.mark.parametrize(("endpoint", "normalized"), [
+    ("http://127.0.0.1:18081/", "http://127.0.0.1:18081"),
+    ("https://192.168.1.2:18081", "https://192.168.1.2:18081"),
+])
+def test_normalize_explicit_local_endpoint(endpoint, normalized):
+    assert normalize_endpoint(endpoint) == normalized
+
+
+@pytest.mark.parametrize(("payload", "content_type"), [
+    (b'{"api_version":1,"api_version":1,"ready":true}', "application/json"),
+    (b'{"api_version":NaN,"ready":true}', "application/json"),
+    (b'{"api_version":true,"ready":true}', "application/json"),
+    (b'{"api_version":2,"ready":true}', "application/json"),
+    (b'[]', "application/json"),
+    (b'{"api_version":1,"ready":true}', "text/plain"),
+    (b"x"*16385, "application/json"),
+])
+async def test_reject_malformed_health_replies(payload, content_type):
+    app = web.Application()
+
+    async def health(_):
+        return web.Response(body=payload, content_type=content_type)
+
+    app.router.add_get("/v1/health", health)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        client = BridgeClient(session, str(server.make_url("/")), TOKEN)
+        with pytest.raises(BridgeIncompatible):
+            await client.discover()
+
+
+async def test_never_follow_redirect_or_send_credentials_to_redirect_target():
+    received = []
+    target = web.Application()
+
+    async def sink(request):
+        received.append(request.headers.get("Authorization"))
+        return web.json_response({"api_version": 1, "ready": True})
+
+    target.router.add_get("/sink", sink)
+    async with TestServer(target) as redirect_server:
+        app = web.Application()
+
+        async def health(_):
+            raise web.HTTPFound(str(redirect_server.make_url("/sink")))
+
+        app.router.add_get("/v1/health", health)
+        async with TestServer(app) as server, aiohttp.ClientSession() as session:
+            client = BridgeClient(session, str(server.make_url("/")), TOKEN)
+            with pytest.raises(BridgeError, match="rejected"):
+                await client.discover()
+    assert received == []
+
+
+def _certificates(tmp_path):
+    """Build a short-lived test-only CA and IP SAN leaf. Do not alter system trust."""
+    now = datetime.now(timezone.utc)
+    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Disposable test CA")])
+    ca = (
+        x509.CertificateBuilder().subject_name(ca_name).issuer_name(ca_name)
+        .public_key(ca_key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
+        .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    leaf = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Local test bridge")]))
+        .issuer_name(ca_name).public_key(key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
+        .add_extension(x509.KeyUsage(True, False, True, False, False, False, False, False, False), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.SubjectAlternativeName([x509.IPAddress(IPv4Address("127.0.0.1"))]), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    cert_path, key_path, ca_path = (tmp_path / n for n in ("leaf.pem", "key.pem", "ca.pem"))
+    cert_path.write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ))
+    key_path.chmod(0o600)
+    ca_path.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    return cert_path, key_path, ca_path
+
+
+async def test_tls_verified_and_untrusted_certificate_rejected(tmp_path):
+    cert, key, ca = _certificates(tmp_path)
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.minimum_version = ssl.TLSVersion.TLSv1_2
+    server_context.load_cert_chain(cert, key)
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    control, _ = make_apps(enrollment)
+    server = TestServer(control)
+    await server.start_server(ssl=server_context)
+    loop = asyncio.get_running_loop()
+    original_handler = loop.get_exception_handler()
+    expected_disconnects = []
+
+    def handshake_handler(current_loop, ctx):
+        if (ctx.get("message") == "Error on transport creation for incoming connection"
+                and isinstance(ctx.get("exception"), ConnectionResetError)):
+            expected_disconnects.append(ctx["exception"])
+        elif original_handler is not None:
+            original_handler(current_loop, ctx)
+        else:
+            current_loop.default_exception_handler(ctx)
+
+    try:
+        endpoint = str(server.make_url("/"))
+        loop.set_exception_handler(handshake_handler)
+        try:
+            async with aiohttp.ClientSession() as session:
+                with pytest.raises(BridgeUnavailable):
+                    await BridgeClient(session, endpoint, TOKEN).discover()
+            # Let the refused TLS handshake finish on the local server.
+            await asyncio.sleep(0.05)
+        finally:
+            loop.set_exception_handler(original_handler)
+        # Explicit CA scoped solely to this test client's SSL context. Verification stays on.
+        context = bridge_tls_context(endpoint, ca.read_text())
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+        async with aiohttp.ClientSession() as session:
+            client = BridgeClient(session, endpoint, TOKEN, context)
+            assert (await client.discover())["id"] == enrollment.display_id
+            receipt = await client.show(enrollment.display_id, "TLS TEST", "", 60)
+            assert receipt["revision"] == 1
+            assert (await client.status(enrollment.display_id))["desired_state"] == "message"
+    finally:
+        await server.close()
+
+
+def test_ca_validation(tmp_path):
+    leaf, key, ca = _certificates(tmp_path)
+    pem = ca.read_text()
+    for bad in ("not a PEM", pem + pem, pem + key.read_text(), leaf.read_text(), "a" * 8193):
+        with pytest.raises(ValueError):
+            bridge_tls_context("https://127.0.0.1:18081", bad)
+    with pytest.raises(ValueError):
+        bridge_tls_context("http://127.0.0.1:18081", pem)
+    assert bridge_tls_context("https://127.0.0.1:18081", "") is None
+
+
+async def test_real_ha_https_config_flow(hass, tmp_path):
+    from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+    from homeassistant.data_entry_flow import FlowResultType
+    from homeassistant.helpers import device_registry as dr
+    from custom_components.flightwall_display.const import DOMAIN
+    from flightwall_bridge.state import DisplayState
+    import msgpack
+
+    cert, key, ca = _certificates(tmp_path)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    enrollment = Enrollment(str(uuid4()), "TLS HA lab", "127.0.0.1", TOKEN)
+    state = DisplayState()
+    control, data = make_apps(enrollment, state)
+    server = TestServer(control)
+    await server.start_server(ssl=context)
+    try:
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+        inputs = {"endpoint": str(server.make_url("/")), "token": TOKEN, "ca_certificate": "bad"}
+        invalid = await hass.config_entries.flow.async_configure(result["flow_id"], inputs)
+        assert invalid["errors"] == {"base": "invalid_connection"}
+        inputs["ca_certificate"] = ca.read_text()
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], inputs)
+        assert result["type"] == FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done()
+        entry = result["result"]
+        assert entry.state == ConfigEntryState.LOADED
+        assert entry.data["ca_certificate"] == inputs["ca_certificate"]
+        devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+        assert len(devices) == 1
+        await hass.services.async_call(DOMAIN, "show_message", {
+            "device_id": devices[0].id, "line1": "HTTPS FROM HA", "duration": 60
+        }, blocking=True)
+        async with TestServer(data) as device, aiohttp.ClientSession() as session:
+            async with session.post(device.make_url("/v2/flights")) as response:
+                assert response.status == 200
+                assert msgpack.unpackb(await response.read(), raw=False)["f"][0]["orig"] == "HTTPS FROM HA"
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    finally:
+        await server.close()

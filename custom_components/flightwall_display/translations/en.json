@@ -3,29 +3,32 @@
     "step": {
       "user": {
         "title": "Connect to a local FlightWall bridge",
-        "description": "Requires a separately installed, enrolled bridge. Use HTTPS for a private IPv4 address, or HTTP on loopback for an isolated lab. No network settings are changed.",
+        "description": "Requires a separately installed, enrolled bridge. Use HTTPS for a private IPv4 address, or HTTP on loopback for an isolated lab. No network settings are changed. For a private HTTPS bridge, paste its public CA certificate obtained directly from your bridge administrator, never a private key.",
         "data": {
           "endpoint": "Bridge URL",
-          "token": "Bridge credential"
+          "token": "Bridge credential",
+          "ca_certificate": "Optional bridge CA certificate (PEM)"
         }
       },
       "reconfigure": {
         "title": "Update bridge connection",
         "data": {
           "endpoint": "Bridge URL",
-          "token": "Bridge credential"
+          "token": "Bridge credential",
+          "ca_certificate": "Optional bridge CA certificate (PEM)"
         }
       },
       "reauth_confirm": {
         "title": "Reconnect to the local bridge",
         "data": {
           "endpoint": "Bridge URL",
-          "token": "Bridge credential"
+          "token": "Bridge credential",
+          "ca_certificate": "Optional bridge CA certificate (PEM)"
         }
       }
     },
     "error": {
-      "invalid_connection": "Enter a valid private bridge URL and credential. Plain HTTP is permitted only on loopback.",
+      "invalid_connection": "Enter a valid private bridge URL and credential. Plain HTTP is permitted only on loopback. An optional PEM CA must be valid and used only with HTTPS.",
       "invalid_auth": "The bridge rejected the credential.",
       "cannot_connect": "Unable to connect to the bridge. Check the address, TLS trust and availability.",
       "unsupported_bridge": "The bridge API or display capability is not supported by this test version."

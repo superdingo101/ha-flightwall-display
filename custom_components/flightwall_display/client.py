@@ -6,6 +6,7 @@ import ipaddress
 import json
 import math
 import re
+import ssl
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
@@ -19,6 +20,8 @@ _LOCAL = tuple(ipaddress.IPv4Network(net) for net in (
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 _TEXT = re.compile(rf"[A-Z0-9 ]{{1,{FULL_ROW_WIDTH}}}")
 RESPONSE_LIMIT = 16384
+CA_LIMIT = 8192
+_CA_PEM = re.compile(r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----")
 
 
 class BridgeError(Exception):
@@ -71,6 +74,27 @@ def validate_token(value: str) -> str:
     if type(value) is not str or not _TOKEN.fullmatch(value):
         raise ValueError("Invalid bridge credential format")
     return value
+
+
+def bridge_tls_context(endpoint: str, ca_certificate: str = "") -> ssl.SSLContext | None:
+    """Construct an endpoint-specific trust store; never disable verification."""
+    endpoint = normalize_endpoint(endpoint)
+    if type(ca_certificate) is not str or len(ca_certificate) > CA_LIMIT:
+        raise ValueError("Invalid bridge CA certificate")
+    if not ca_certificate.strip():
+        return None
+    pem = ca_certificate.strip()
+    if not endpoint.startswith("https://") or not _CA_PEM.fullmatch(pem):
+        raise ValueError("Use one PEM CA certificate with an HTTPS bridge")
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_verify_locations(cadata=pem)
+        if len(context.get_ca_certs()) != 1:
+            raise ValueError
+    except (ssl.SSLError, ValueError):
+        raise ValueError("Invalid bridge CA certificate") from None
+    return context
 
 
 def validate_lines(line1, line2=None) -> None:
@@ -137,10 +161,13 @@ def _descriptor(value):
 
 
 class BridgeClient:
-    def __init__(self, session: aiohttp.ClientSession, endpoint: str, token: str):
+    def __init__(self, session: aiohttp.ClientSession, endpoint: str, token: str, tls_context: ssl.SSLContext | None = None):
         self._session = session
         self._endpoint = normalize_endpoint(endpoint)
         self._token = validate_token(token)
+        if tls_context is not None and (tls_context.verify_mode != ssl.CERT_REQUIRED or not tls_context.check_hostname or not self._endpoint.startswith("https://")):
+            raise ValueError("Bridge TLS verification must remain enabled")
+        self._tls_context = tls_context
 
     async def _request(self, method, path, body=None) -> dict:
         try:
@@ -151,6 +178,7 @@ class BridgeClient:
                 json=body,
                 timeout=aiohttp.ClientTimeout(total=8),
                 allow_redirects=False,
+                ssl=self._tls_context if self._tls_context is not None else True,
                 auto_decompress=False,
             ) as response:
                 if response.status in (401, 403):

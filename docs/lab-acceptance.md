@@ -35,30 +35,78 @@ private token and config and starts separate listeners for 10 minutes.
 No sudo, firewall, DNS, vendor or router changes. Use separate terminal/session
 for normal simulator requests. Stop with Ctrl-C or wait for timeout.
 
+By default the control API is also loopback-only. For HA on a separate
+machine or namespace, set CONTROL_IP to an **existing** private IPv4 address
+of the bridge host reachable by that disposable HA instance over your trusted
+LAN. The following block creates a short-lived CA and IP-SAN server certificate
+for that endpoint using OpenSSL. It deliberately leaves the simulated device
+listener on loopback. Do not use port forwarding or open firewall rules for
+this test. If there is no appropriate existing route, use a same-namespace lab.
+
 ```bash
 (
   set -eu
   umask 077
   PYTHONPATH="$PWD/bridge"; export PYTHONPATH
+  CONTROL_IP=127.0.0.1  # Change only for a separate disposable HA host
+  export CONTROL_IP
   LAB="$(mktemp -d)"
   export LAB
   trap 'rm -rf -- "$LAB"' EXIT
   python -m venv "$LAB/venv"
   "$LAB/venv/bin/python" -m pip install -r bridge/requirements-prototype.txt
   "$LAB/venv/bin/python" - <<'PY'
-import json, os, secrets, uuid
+import ipaddress, json, os, secrets, subprocess, uuid
 from pathlib import Path
 root = Path(os.environ["LAB"])
+control = ipaddress.IPv4Address(os.environ["CONTROL_IP"])
+allowed = [ipaddress.IPv4Network(net) for net in
+           ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+if not any(control in net for net in allowed):
+    raise SystemExit("Use an existing private IPv4 address")
 token = root / "token"
 token.write_text(secrets.token_urlsafe(32))
 config = {
     "display_id": str(uuid.uuid4()), "label": "FlightWall Lab",
     "device_source": "127.0.0.1", "token_file": str(token),
-    "control_bind": "127.0.0.1", "control_port": 18081,
+    "control_bind": str(control), "control_port": 18081,
     "device_bind": "127.0.0.1", "device_port": 18080,
 }
+scheme = "http"
+if not control.is_loopback:
+    # All keys and files remain in the owner-only temporary directory.
+    def openssl(*args):
+        subprocess.run(["openssl", *args], cwd=root, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "ca.key", "-out", "ca.pem", "-days", "1",
+            "-subj", "/CN=FlightWall Disposable Lab CA",
+            "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", "server.key", "-out", "server.csr",
+            "-subj", "/CN=FlightWall Disposable Lab")
+    (root / "server.ext").write_text(
+        "basicConstraints=critical,CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid,issuer\n"
+        f"subjectAltName=IP:{control}\n"
+    )
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem",
+            "-CAkey", "ca.key", "-CAcreateserial", "-out", "server.pem",
+            "-days", "1", "-sha256", "-extfile", "server.ext")
+    openssl("verify", "-x509_strict", "-purpose", "sslserver",
+            "-verify_ip", str(control), "-CAfile", "ca.pem", "server.pem")
+    config.update(tls_cert=str(root / "server.pem"), tls_key=str(root / "server.key"))
+    (root / "ca.key").unlink()
+    scheme = "https"
+    print("Public CA certificate file:", root / "ca.pem")
 (root / "config.json").write_text(json.dumps(config))
-print("Control URL: http://127.0.0.1:18081")
+print(f"Control URL: {scheme}://{control}:18081")
 print("Private token file:", token)
 PY
   "$LAB/venv/bin/python" -m flightwall_bridge --config "$LAB/config.json" --duration 600
@@ -70,10 +118,14 @@ If testing using HA, copy only custom_components/flightwall_display into a
 existing configuration. Restart that disposable HA only. In Settings →
 Devices & services → Add integration, find FlightWall Display. The endpoint
 above is valid **only if HA and the bridge share the same network namespace**.
-Containers usually do not. A separate host or namespace requires a trusted
-TLS endpoint (private numeric address, certificate SAN matching that address,
-CA already trusted by HA); do not disable certificate verification, publish
-the ports, or send the token over LAN HTTP. An owner-managed authenticated
+Containers usually do not. With the HTTPS option above, paste the full public
+PEM from ca.pem (including BEGIN/END CERTIFICATE) into the optional Trusted CA
+certificate field. Never paste a private key. Trust is scoped to this entry;
+IP-SAN and expiration validation remain enabled. The token must be entered
+privately; do not paste it into chat, logs, or public configuration. If using
+a separately provisioned CA already trusted by HA, leave the optional CA field
+blank. Do not disable certificate verification, publish the ports, or send the
+token over LAN HTTP. An owner-managed authenticated
 tunnel bringing the control endpoint to HA loopback is another option but
 must be independently assessed. No token should be posted in logs or GitHub.
 

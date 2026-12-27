@@ -16,7 +16,7 @@ from .const import (
     CONF_DISPLAY_ID, CONF_LABEL, DEFAULT_TTL, DOMAIN, FULL_ROW_WIDTH, MAX_TTL,
     MIN_TTL, SERVICE_CLEAR, SERVICE_SHOW,
 )
-from .coordinator import FlightWallConfigEntry, FlightWallCoordinator
+from .coordinator import FlightWallConfigEntry, async_create_coordinator
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.SENSOR]
@@ -74,7 +74,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: FlightWallConfigEntry) -> bool:
-    coordinator = FlightWallCoordinator(hass, entry)
+    coordinator = await async_create_coordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
     dr.async_get(hass).async_get_or_create(

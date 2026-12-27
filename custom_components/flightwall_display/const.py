@@ -3,6 +3,7 @@
 DOMAIN = "flightwall_display"
 CONF_ENDPOINT = "endpoint"
 CONF_TOKEN = "token"
+CONF_CA_CERTIFICATE = "ca_certificate"
 CONF_DISPLAY_ID = "display_id"
 CONF_LABEL = "label"
 SERVICE_SHOW = "show_message"

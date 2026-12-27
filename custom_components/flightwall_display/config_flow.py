@@ -9,9 +9,9 @@ from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, Tex
 
 from .client import (
     BridgeAuthError, BridgeClient, BridgeError, BridgeIncompatible,
-    normalize_endpoint, validate_token,
+    bridge_tls_context, normalize_endpoint, validate_token,
 )
-from .const import CONF_DISPLAY_ID, CONF_ENDPOINT, CONF_LABEL, CONF_TOKEN, DOMAIN
+from .const import CONF_CA_CERTIFICATE, CONF_DISPLAY_ID, CONF_ENDPOINT, CONF_LABEL, CONF_TOKEN, DOMAIN
 
 
 class FlightWallConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -43,11 +43,13 @@ class FlightWallConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             try:
                 endpoint = normalize_endpoint(user_input[CONF_ENDPOINT])
                 token = validate_token(user_input[CONF_TOKEN])
+                ca_certificate = user_input.get(CONF_CA_CERTIFICATE, "")
+                tls_context = await self.hass.async_add_executor_job(bridge_tls_context, endpoint, ca_certificate)
             except ValueError:
                 errors["base"] = "invalid_connection"
             else:
                 try:
-                    client = BridgeClient(async_get_clientsession(self.hass), endpoint, token)
+                    client = BridgeClient(async_get_clientsession(self.hass), endpoint, token, tls_context)
                     display = await client.discover()
                     await client.status(display["id"])
                 except BridgeAuthError:
@@ -61,6 +63,7 @@ class FlightWallConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     data = {
                         CONF_ENDPOINT: endpoint,
                         CONF_TOKEN: token,
+                        CONF_CA_CERTIFICATE: ca_certificate,
                         CONF_DISPLAY_ID: display["id"],
                         CONF_LABEL: display["label"],
                     }
@@ -73,8 +76,10 @@ class FlightWallConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         endpoint_marker = vol.Required(CONF_ENDPOINT)
         if entry is not None:
             endpoint_marker = vol.Required(CONF_ENDPOINT, default=entry.data[CONF_ENDPOINT])
+        ca_marker = vol.Optional(CONF_CA_CERTIFICATE, default=entry.data.get(CONF_CA_CERTIFICATE, "") if entry else "")
         schema = vol.Schema({
             endpoint_marker: TextSelector(TextSelectorConfig(type=TextSelectorType.URL)),
             vol.Required(CONF_TOKEN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
+            ca_marker: TextSelector(TextSelectorConfig(multiline=True)),
         })
         return self.async_show_form(step_id=step, data_schema=schema, errors=errors)
