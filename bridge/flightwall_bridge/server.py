@@ -181,6 +181,9 @@ async def _poll(request: web.Request) -> web.StreamResponse:
     state = request.app[STATE]
     revision, payload = state.snapshot()
     response = web.Response(body=payload, content_type=CONTENT_TYPE)
+    # A short-lived connection permits on-demand gateway diversion to end on
+    # the next device poll without a lingering HTTP keep-alive NAT mapping.
+    response.force_close()
     # Only record a completed local response, never claim physical rendering.
     await response.prepare(request)
     await response.write_eof()

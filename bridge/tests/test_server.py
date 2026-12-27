@@ -42,6 +42,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         async with self.data.post("/v2/flights", data=b"simulated device request") as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(response.content_type, "application/x-msgpack")
+            self.assertEqual(response.headers.get("Connection"), "close")
             return msgpack.unpackb(await response.read(), raw=False)
 
     async def call(self, method, path, status, *, headers=None, **kwargs):
