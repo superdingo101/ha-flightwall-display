@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from uuid import uuid4
+from types import SimpleNamespace
 
 OLD = ""
 MOUNT = Path("/")
@@ -83,6 +85,38 @@ def stop_and_cleanup(root, unit):
     require(state in ("inactive", "failed"), "controller stop not verified; rollback retained")
     cleanup(root)
 
+
+def observer_batch(table, config):
+    """Diagnostic counters only, in the same disposable rule table."""
+    require(len(config.destinations) == 1, "diagnostic requires one observed API target")
+    target = config.destinations[0]
+    return (
+        f"add counter ip {table} native_to_api\n"
+        f"add counter ip {table} native_from_api\n"
+        f"add chain ip {table} observe_forward {{ type filter hook forward priority 100; policy accept; }}\n"
+        f'add rule ip {table} observe_forward iifname "{config.interface}" '
+        f"ip saddr {config.device} ip daddr {target} tcp dport 80 counter name native_to_api\n"
+        f'add rule ip {table} observe_forward oifname "{config.interface}" '
+        f"ip saddr {target} ip daddr {config.device} tcp sport 80 counter name native_from_api\n"
+    )
+
+
+def observations(table):
+    raw = json.loads(cmd(NFT, "-j", "list", "table", "ip", table, timeout=3).stdout)
+    counters = {}
+    active = None
+    for entry in raw["nftables"]:
+        counter = entry.get("counter", {})
+        if counter.get("name") in ("native_to_api", "native_from_api"):
+            counters[counter["name"]] = counter["packets"]
+        aset = entry.get("set", {})
+        if aset.get("name") == "active_targets":
+            active = bool(aset.get("elem", []))
+    require(active is not None and counters.keys() == {"native_to_api", "native_from_api"}
+            and all(type(v) is int and v >= 0 for v in counters.values()),
+            "diagnostic counters are not ready")
+    return active, counters
+
 def route(root):
     # Import only staged, root-owned reviewed source.
     sys.path.insert(0, str(root / "bridge"))
@@ -103,7 +137,16 @@ def route(root):
                 "unsafe controller lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(table not in tables(), "test table already exists")
-        r = lease.NftLease(config)
+        class ObservedLease(lease.NftLease):
+            def start(self):
+                super().start()
+                try:
+                    self.apply(observer_batch(self.table, self.config))
+                except BaseException:
+                    self.close()
+                    raise
+
+        r = (ObservedLease if s.get("observe") is True else lease.NftLease)(config)
         r.table = table
         lease.run(config, DURATION, route=r, stopped=lambda: stop)
     finally:
@@ -159,20 +202,149 @@ def discover_target():
     say("Exact device/API destination scope: PASS")
     return str(addr)
 
-def verify_status(c, ca, token):
+def bridge_request(c, ca, token, method="GET", body=None):
     ctx = ssl.create_default_context(cafile=str(ca))
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     conn = http.client.HTTPSConnection(CONTROL, c["control_port"], context=ctx, timeout=2)
+    headers = {"Authorization": "Bearer " + token, "Connection": "close"}
+    path = "/v1/displays/" + c["display_id"]
+    if method != "GET":
+        path += "/message"
+        headers["Content-Type"] = "application/json"
     try:
-        conn.request("GET", "/v1/displays/" + c["display_id"],
-                     headers={"Authorization": "Bearer " + token, "Connection": "close"})
+        conn.request(method, path, headers=headers, body=None if body is None else json.dumps(body))
         res = conn.getresponse()
-        require(res.status == 200, "authenticated status not available")
-        value = json.loads(res.read(8193))
-        require(value.get("id") == c["display_id"] and value.get("desired_state") == "idle",
-                "unexpected initial bridge state")
+        require(res.status == 200, "authenticated bridge action not available")
+        data = res.read(8193)
+        require(len(data) <= 8192, "unexpected bridge response size")
+        value = json.loads(data)
+        require(type(value) is dict, "invalid bridge response")
+        if method == "GET":
+            require(value.get("id") == c["display_id"], "unexpected enrolled bridge")
+        return value
     finally:
         conn.close()
+
+
+def verify_status(c, ca, token):
+    value = bridge_request(c, ca, token)
+    require(value.get("desired_state") == "idle", "unexpected initial bridge state")
+
+
+def mutate(c, ca, token, status, method, **fields):
+    body = {"epoch": status["epoch"], "expected_revision": status["revision"],
+            "operation_id": str(uuid4()), **fields}
+    receipt = bridge_request(c, ca, token, method, body)
+    require(receipt.get("epoch") == status["epoch"] and
+            receipt.get("revision") == status["revision"] + 1,
+            "unexpected bridge action revision")
+    return receipt
+
+
+def wait_served(c, ca, token, receipt):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        status = bridge_request(c, ca, token)
+        require(status.get("epoch") == receipt["epoch"] and
+                status.get("revision") == receipt["revision"] and
+                status.get("desired_state") == "message",
+                "message replaced or expired before delivery")
+        if status.get("last_served_revision") == receipt["revision"]:
+            say("Local message served to physical device: PASS")
+            return
+        time.sleep(1)
+    raise PreflightError("message delivery to the physical device was not observed")
+
+
+def idle_status(c, ca, token, expected):
+    status = bridge_request(c, ca, token)
+    require(status.get("desired_state") == "idle" and
+            status.get("epoch") == expected["epoch"] and
+            status.get("revision") == expected["revision"],
+            "expected idle state was not preserved")
+    return status
+
+
+def observe_http_ok(target):
+    # On the device-facing interface, match the HTTP status line only.
+    # No capture files, body dumps, URLs or raw addresses are emitted.
+    offset = "((tcp[12] & 0xf0) >> 2)"
+    filt = (f"ip and src host {target} and dst host {DEVICE} and tcp src port 80 and "
+            f"tcp[{offset}:4] = 0x48545450 and tcp[{offset}+8:4] = 0x20323030")
+    try:
+        result = cmd("tcpdump", "-nn", "-q", "-l", "-i", INTERFACE, "-s", "128",
+                     "-c", "2", filt, timeout=30, check=False)
+        output = result.stdout if result.returncode == 0 else ""
+    except subprocess.TimeoutExpired as exc:
+        # One matching packet can still be useful if the same interval has
+        # native forward traffic in both directions.
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("ascii", errors="replace")
+    return len(re.findall(r"\bIP\s+\S+\s+>\s+\S+:", output))
+
+
+def observe_native(c, ca, token, table, target, name, expected):
+    say(f"=== {name}: CHECKING NORMAL FLIGHT TRAFFIC ===")
+    # Five-second lease plus margin, allowing the last local connection to end.
+    time.sleep(7)
+    start = idle_status(c, ca, token, expected)
+    active, before = observations(table)
+    require(not active, "temporary diversion is still active during idle")
+    http_count = observe_http_ok(target)
+    active, after = observations(table)
+    finish = idle_status(c, ca, token, expected)
+    deltas = {k: after[k] - before[k] for k in before}
+    local_unchanged = finish.get("last_served_revision") == start.get("last_served_revision")
+    say(f"Native device-to-API packets: {deltas['native_to_api']}")
+    say(f"Native API-to-device packets: {deltas['native_from_api']}")
+    say(f"Device-facing HTTP 200 packets: {http_count}")
+    say("Local bridge delivery unchanged: " + ("YES" if local_unchanged else "NO"))
+    passed = (not active and all(delta > 0 for delta in deltas.values())
+              and http_count > 0 and local_unchanged)
+    say(f"{name}: " + ("PASS" if passed else "INCONCLUSIVE"))
+    return passed
+
+
+def automatic_test(c, ca, token, table, target):
+    say("=== AUTOMATIC SHORT TEST; DO NOT RUN THE HA SCRIPT ===")
+    say("Watch the display. This test sends two labeled synthetic messages.")
+    status = bridge_request(c, ca, token)
+    results = [observe_native(c, ca, token, table, target, "BASELINE", status)]
+    status = idle_status(c, ca, token, status)
+    say("=== CLEAR TEST MESSAGE (clear after delivery + 10 seconds) ===")
+    receipt = mutate(c, ca, token, status, "PUT", line1="CLEAR TEST",
+                     line2="AUTO RESTORE", ttl_seconds=45)
+    wait_served(c, ca, token, receipt)
+    time.sleep(10)
+    status = bridge_request(c, ca, token)
+    require(status.get("desired_state") == "message" and
+            status.get("epoch") == receipt["epoch"] and
+            status.get("revision") == receipt["revision"],
+            "clear-test message already expired or changed")
+    cleared = mutate(c, ca, token, status, "DELETE")
+    results.append(observe_native(c, ca, token, table, target, "AFTER EXPLICIT CLEAR", cleared))
+    status = idle_status(c, ca, token, cleared)
+    say("=== EXPIRY TEST MESSAGE (25-second lifetime) ===")
+    receipt = mutate(c, ca, token, status, "PUT", line1="EXPIRY TEST",
+                     line2="AUTO RESTORE", ttl_seconds=25)
+    wait_served(c, ca, token, receipt)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        status = bridge_request(c, ca, token)
+        require(status.get("epoch") == receipt["epoch"], "unexpected bridge restart")
+        if status.get("desired_state") == "idle":
+            require(status["revision"] == receipt["revision"] + 1, "unexpected expiry revision")
+            break
+        require(status.get("revision") == receipt["revision"], "expiry-test message replaced")
+        time.sleep(1)
+    else:
+        raise PreflightError("automatic message expiry not observed")
+    results.append(observe_native(c, ca, token, table, target, "AFTER AUTOMATIC EXPIRY", status))
+    say("=== NATIVE ROUTING EVIDENCE ===")
+    say("All three idle windows: " + ("PASS" if all(results) else "INCONCLUSIVE"))
+    say("HTTP success does not establish that any nearby aircraft were in the response.")
+
 
 def main():
     global OLD, MOUNT, DEVICE, LISTENER, CONTROL, INTERFACE
@@ -184,6 +356,7 @@ def main():
     ap.add_argument("--listener", required=True)
     ap.add_argument("--control", required=True)
     ap.add_argument("--interface", required=True)
+    ap.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
     a = ap.parse_args()
     require(socket.gethostname().split(".")[0].lower() == a.host.lower(), "wrong gateway host")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", a.existing_container)
@@ -263,11 +436,20 @@ def main():
             Path(build, "Dockerfile").write_text(dockerfile)
             cmd("docker", "build", "-t", image, build, timeout=600)
     target = discover_target()
+    ident = secrets.token_hex(8)
+    if a.automatic:
+        table = "flightwall_lab_" + ident
+        require(table not in tables(), "diagnostic table name already in use")
+        config = SimpleNamespace(destinations=(target,), device=DEVICE, interface=INTERFACE)
+        # Check support on the actual gateway before starting a bridge or
+        # adding any rule; this invocation only validates an atomic batch.
+        cmd(NFT, "-c", "-f", "-", data=f"create table ip {table}\n" +
+            observer_batch(table, config))
+        say("Scoped diagnostic counter rules (check only): PASS")
     # Root-owned staging; original container, configuration, CA, and HA enrollment untouched.
     root = Path(tempfile.mkdtemp(prefix="flightwall-on-demand.", dir="/run"))
-    ident = secrets.token_hex(8)
     unit = "flightwall-on-demand-" + ident
-    owner_write(root / "scope.json", json.dumps({"id": ident}))
+    owner_write(root / "scope.json", json.dumps({"id": ident, "observe": a.automatic}))
     script = root / "runner.py"
     shutil.copyfile(__file__, script)
     os.chmod(script, 0o600)
@@ -316,20 +498,29 @@ def main():
             "/usr/bin/python3", "-I", str(script), "route", str(root))
         for _ in range(10):
             if "flightwall_lab_" + ident in tables():
-                break
+                if not a.automatic:
+                    break
+                try:
+                    observations("flightwall_lab_" + ident)
+                    break
+                except (PreflightError, subprocess.SubprocessError):
+                    pass
             time.sleep(1)
         else:
             raise PreflightError("controller failed to arm")
-        say("=== IDLE BASELINE: 20 SECONDS ===")
-        say("Watch the normal flight display; the local message route is inactive.")
-        time.sleep(20)
-        say("=== RUN FLIGHTWALL PHYSICAL ACCEPTANCE IN TEST HA NOW ===")
-        say("Watch message changes, expiry and clear. Emergency stop: Ctrl-C.")
-        for elapsed in range(0, 250, 10):
-            require(cmd("systemctl", "is-active", unit, check=False).returncode == 0,
-                    "controller stopped early")
-            say(f"Elapsed since prompt: {elapsed}s")
-            time.sleep(10)
+        if a.automatic:
+            automatic_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target)
+        else:
+            say("=== IDLE BASELINE: 20 SECONDS ===")
+            say("Watch the normal flight display; the local message route is inactive.")
+            time.sleep(20)
+            say("=== RUN FLIGHTWALL PHYSICAL ACCEPTANCE IN TEST HA NOW ===")
+            say("Watch message changes, expiry and clear. Emergency stop: Ctrl-C.")
+            for elapsed in range(0, 250, 10):
+                require(cmd("systemctl", "is-active", unit, check=False).returncode == 0,
+                        "controller stopped early")
+                say(f"Elapsed since prompt: {elapsed}s")
+                time.sleep(10)
         say("=== TEST LOG ===")
     finally:
         if armed:
