@@ -4,7 +4,7 @@
 
 An unofficial, independent Home Assistant integration under development for repurposing TheFlightWall LED displays as local smart-home information displays, without opening the enclosure or changing the original firmware.
 
-> **Experimental development repository — not ready to install.** No working Home Assistant integration or supported installation procedure has been released yet.
+> **Experimental development repository — not ready to install.** A local-only laboratory alpha is under development; no supported installation procedure or release is available. See [the lab acceptance checklist](docs/lab-acceptance.md).
 
 ## Proof of concept
 
@@ -25,7 +25,7 @@ Only the FlightWall Mini has been used in the initial proof of concept. Other mo
 
 ## Architecture
 
-The planned integration will communicate with a small, separately configured local bridge. The bridge will provide the device-facing response on an explicitly authorized network path. Home Assistant itself will not modify firewalls, DNS, Wi-Fi profiles or firmware.
+The laboratory integration communicates with a small, separately configured local bridge through an authenticated control API. The bridge serves independently authored local messages or an empty response on a separate device listener. This alpha has no vendor forwarding, live-flight mixing, automatic layout switching, or automatic network restoration. Home Assistant itself will not modify firewalls, DNS, Wi-Fi profiles or firmware.
 
 A standard Marketplace download alone cannot configure the underlying network routing. The exact production setup and recovery procedure are part of the research roadmap.
 
@@ -33,13 +33,13 @@ See the [detailed implementation and release roadmap](docs/roadmap.md), [pinned 
 
 ## Development
 
-The initial package contains metadata and a non-functional integration stub. Run the lightweight repository tests with:
+Run the lightweight repository tests with:
 
 ```sh
 python -m unittest discover -s tests -v
 ```
 
-Full Home Assistant runtime tests, compatibility claims and installation instructions will be added only after implementation and real-device validation.
+The draft bridge and Home Assistant runtime tests, supported lab profile, and outstanding physical acceptance gates are described in [the lab acceptance checklist](docs/lab-acceptance.md). These tests use loopback networking and invented data; physical acceptance for this implementation is pending.
 
 ## License and independence
 

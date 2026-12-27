@@ -7,6 +7,7 @@
   "codeowners": [
     "@superdingo101"
   ],
+  "config_flow": true,
   "connectivity": [
     "network"
   ],
@@ -15,5 +16,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/superdingo101/ha-flightwall-display/issues",
   "requirements": [],
-  "version": "0.0.0"
+  "version": "0.0.1"
 }

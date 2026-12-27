@@ -1,0 +1,32 @@
+show_message:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: flightwall_display
+    line1:
+      required: true
+      selector:
+        text:
+    line2:
+      required: false
+      selector:
+        text:
+    duration:
+      required: false
+      default: 60
+      selector:
+        number:
+          min: 10
+          max: 3600
+          step: 1
+          unit_of_measurement: s
+          mode: box
+clear_message:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: flightwall_display
