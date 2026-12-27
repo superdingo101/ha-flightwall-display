@@ -67,11 +67,11 @@
         },
         "line1": {
           "name": "Message line 1",
-          "description": "1–20 uppercase ASCII letters, digits or spaces."
+          "description": "1–20 ASCII letters, digits or spaces. Lowercase is automatically converted to uppercase."
         },
         "line2": {
           "name": "Message line 2",
-          "description": "Optional 1–20 uppercase ASCII letters, digits or spaces. Leave blank for no second line."
+          "description": "Optional 1–20 ASCII letters, digits or spaces. Lowercase is automatically converted to uppercase. Leave blank for no second line."
         },
         "duration": {
           "name": "Duration",

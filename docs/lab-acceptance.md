@@ -136,19 +136,21 @@ enrolled device. Example data (replace with the actual local registry ID):
 action: flightwall_display.show_message
 data:
   device_id: YOUR_DISPOSABLE_HA_DEVICE_ID
-  line1: GARAGE CLOSED
-  line2: DINNER AT 6 PM
+  line1: Garage closed
+  line2: Dinner at 6pm
   duration: 60
 ```
 
 Example with an HA template; substitute an existing entity and restrict the
-result to the supported alphabet and width:
+result to the supported alphabet and width. HA automatically converts lowercase
+ASCII letters to uppercase before sending to the bridge. Unsupported characters
+and overlong lines are still rejected rather than silently changed or clipped:
 
 ```yaml
 action: flightwall_display.show_message
 data:
   device_id: YOUR_DISPOSABLE_HA_DEVICE_ID
-  line1: "{{ 'GARAGE ' + states('sensor.example_garage') | upper }}"
+  line1: "{{ 'Garage ' + states('sensor.example_garage') }}"
   duration: 60
 ```
 
@@ -178,7 +180,8 @@ Do not set network-wide DNS interception or intercept HTTPS. Do not capture
 or replay vendor credentials.
 
 Record the starting layout/speed and restore them if changed. Test:
-- [ ] Physical screen matches HOME ASSISTANT plus both HA action lines.
+- [ ] Physical screen matches HOME ASSISTANT plus both HA action lines, including
+      mixed-case HA input rendered in uppercase.
 - [ ] Exactly 20 characters on each full row, particularly Aircraft type.
 - [ ] Empty optional line is visually blank (not N/A).
 - [ ] Replacing the message appears within a normal device polling cycle.

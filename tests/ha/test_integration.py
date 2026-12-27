@@ -7,6 +7,7 @@ from unittest.mock import patch
 import msgpack
 import pytest
 import pytest_socket
+import voluptuous as vol
 from aiohttp.test_utils import TestClient, TestServer
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType
@@ -145,7 +146,7 @@ async def test_invalid_action_and_unknown_target(hass, local_bridge):
     device = get_device(hass, entry)
     with pytest.raises(ServiceValidationError):
         await hass.services.async_call(DOMAIN, "show_message", {
-            "device_id": device.id, "line1": "bad private text"
+            "device_id": device.id, "line1": "bad private text!"
         }, blocking=True)
     with pytest.raises(ServiceValidationError):
         await hass.services.async_call(DOMAIN, "clear_message", {"device_id": "unknown"}, blocking=True)
@@ -196,7 +197,45 @@ async def test_admin_action_and_ha_template(hass, local_bridge, hass_read_only_u
     hass.states.async_set("sensor.lab_garage", "closed")
     script = Script(hass, SCRIPT_SCHEMA([{
         "action": "flightwall_display.show_message",
-        "data": {"device_id": device.id, "line1": "{{ 'GARAGE ' + states('sensor.lab_garage') | upper }}", "duration": 60},
+        "data": {"device_id": device.id, "line1": "{{ 'Garage ' + states('sensor.lab_garage') }}", "duration": 60},
     }]), "Test template", DOMAIN)
     await script.async_run(context=Context())
     assert (await poll(local_bridge[4]))["f"][0]["orig"] == "GARAGE CLOSED"
+
+@pytest.mark.parametrize(("line1", "line2", "expected1", "expected2"), [
+    ("Garage closed", "Dinner at 6pm", "GARAGE CLOSED", "DINNER AT 6PM"),
+    ("abcdefghijklmnopqrst", "aBcDeFgHiJ0123456789", "ABCDEFGHIJKLMNOPQRST", "ABCDEFGHIJ0123456789"),
+    ("Fan off", "", "FAN OFF", " "),
+    ("Garage Closed", None, "GARAGE CLOSED", " "),
+    ("  72f ", "ev 85", "  72F ", "EV 85"),
+])
+async def test_action_automatically_normalizes_case(hass, local_bridge, line1, line2, expected1, expected2):
+    entry = await setup_entry(hass, local_bridge)
+    device = get_device(hass, entry)
+    data = {"device_id": device.id, "line1": line1, "duration": 60}
+    if line2 is not None:
+        data["line2"] = line2
+    await hass.services.async_call(DOMAIN, "show_message", data, blocking=True)
+    record = (await poll(local_bridge[4]))["f"][0]
+    assert record["orig"] == expected1
+    assert record["ac_name"] == expected2
+    assert local_bridge[0].revision == 1
+
+
+@pytest.mark.parametrize(("line1", "line2"), [
+    ("ß", ""), ("ı", ""), ("ſ", ""), ("café", ""), ("A!", ""),
+    ("   ", ""), ("a"*21, ""), ("", ""), ("ok", "ß"),
+    ("ok", "a"*21), ("ok", " "), ("ok", "a\tb"), ("line\nbreak", ""),
+])
+async def test_action_rejects_unsupported_input_before_mutation(hass, local_bridge, line1, line2):
+    entry = await setup_entry(hass, local_bridge)
+    device = get_device(hass, entry)
+    # HA rejects length violations at schema validation, before calling the
+    # service handler; other unsupported characters fail in the client.
+    error_type = vol.Invalid if not 1 <= len(line1) <= 20 or len(line2) > 20 else ServiceValidationError
+    with pytest.raises(error_type):
+        await hass.services.async_call(DOMAIN, "show_message", {
+            "device_id": device.id, "line1": line1, "line2": line2,
+        }, blocking=True)
+    assert local_bridge[0].revision == 0
+    assert await poll(local_bridge[4]) == {"v": 1, "f": []}

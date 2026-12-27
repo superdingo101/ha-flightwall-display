@@ -18,7 +18,7 @@ _LOCAL = tuple(ipaddress.IPv4Network(net) for net in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
 ))
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43,128}")
-_TEXT = re.compile(rf"[A-Z0-9 ]{{1,{FULL_ROW_WIDTH}}}")
+_TEXT = re.compile(rf"[A-Za-z0-9 ]{{1,{FULL_ROW_WIDTH}}}")
 RESPONSE_LIMIT = 16384
 CA_LIMIT = 8192
 _CA_PEM = re.compile(r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----")
@@ -97,13 +97,17 @@ def bridge_tls_context(endpoint: str, ca_certificate: str = "") -> ssl.SSLContex
     return context
 
 
-def validate_lines(line1, line2=None) -> None:
+def normalize_lines(line1, line2=None) -> tuple[str, str | None]:
+    """Validate the original ASCII input, then uppercase for the unchanged bridge API."""
+    # Validate before uppercasing so non-ASCII case expansions cannot bypass
+    # the character or original length limits (e.g. ß -> SS).
     if type(line1) is not str or not _TEXT.fullmatch(line1) or not line1.strip():
-        raise ValueError("Line 1 requires 1-20 uppercase ASCII letters, digits or spaces")
+        raise ValueError("Line 1 requires 1-20 ASCII letters, digits or spaces")
     if line2 is not None and line2 != "" and (
         type(line2) is not str or not _TEXT.fullmatch(line2) or not line2.strip()
     ):
-        raise ValueError("Line 2 requires 1-20 uppercase ASCII letters, digits or spaces")
+        raise ValueError("Line 2 requires 1-20 ASCII letters, digits or spaces")
+    return line1.upper(), line2.upper() if line2 is not None else None
 
 
 def _uuid(value) -> bool:
@@ -254,7 +258,7 @@ class BridgeClient:
         return receipt
 
     async def show(self, display_id, line1, line2, duration):
-        validate_lines(line1, line2)
+        line1, line2 = normalize_lines(line1, line2)
         if type(duration) is not int or not MIN_TTL <= duration <= MAX_TTL:
             raise ValueError("Duration must be an integer from 10 to 3600 seconds")
         return await self._mutate(display_id, "PUT", {"line1": line1, "line2": line2, "ttl_seconds": duration})
