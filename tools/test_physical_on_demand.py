@@ -247,6 +247,60 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(served.call_count,2)
         self.assertEqual([call.args[5] for call in native.call_args_list],["BASELINE","AFTER EXPLICIT CLEAR","AFTER AUTOMATIC EXPIRY"])
 
+    def test_passive_filters_scoped_and_status_classes(self):
+        filters = lab.passive_filters("10.0.0.2")
+        self.assertEqual(set(filters), {"posts", "syn", "response_data", "http",
+                                        "http_2xx", "http_3xx", "http_4xx", "http_5xx"})
+        self.assertIn("src host 10.0.0.2 and tcp dst port 80", filters["posts"])
+        self.assertIn("0x504f5354", filters["posts"])
+        self.assertIn("(tcp[13] & 0x12) = 0x02", filters["syn"])
+        for name in ("response_data", "http", "http_2xx", "http_3xx", "http_4xx", "http_5xx"):
+            self.assertIn("dst host 10.0.0.2 and tcp src port 80", filters[name])
+        for digit in "2345":
+            self.assertIn(f"0x{ord(digit):02x}", filters[f"http_{digit}xx"])
+
+    def test_passive_capture_metadata_timeout_no_files_or_packet_dumps(self):
+        raw = b"123.000001 IP 10.0.0.2.1234 > 93.184.216.34.80: tcp 123\n"
+        with patch.object(lab,"cmd",side_effect=subprocess.TimeoutExpired("tcpdump",55,output=raw)) as run:
+            name, packets = lab.passive_capture(("posts","test filter"))
+        self.assertEqual(name,"posts")
+        self.assertEqual(packets,[(123.000001,"10.0.0.2",1234,"93.184.216.34",80)])
+        for forbidden in ("-A", "-X", "-w"):
+            self.assertNotIn(forbidden,run.call_args.args)
+        self.assertIn("-p",run.call_args.args)
+
+    def test_passive_summary_anonymizes_endpoint_and_detects_reuse_and_status(self):
+        device, endpoint = "10.0.0.2", "93.184.216.34"
+        caps = {k: [] for k in lab.passive_filters(device)}
+        caps["posts"] = [(0,device,1234,endpoint,80),(10,device,1234,endpoint,80),
+                         (20,device,2345,endpoint,80)]
+        caps["syn"] = [(-.1,device,1234,endpoint,80),
+                       (19,device,2345,endpoint,80)]
+        reply = (11,endpoint,80,device,1234)
+        caps["response_data"] = [reply]
+        caps["http"] = [reply]
+        caps["http_2xx"] = [reply]
+        with patch.object(lab,"say") as say:
+            lab.passive_summary(caps,device)
+        text = "\n".join(c.args[0] for c in say.call_args_list)
+        self.assertIn("Distinct public destinations for matching POSTs: 1",text)
+        self.assertIn("Distinct client TCP ports: 2",text)
+        self.assertIn("Repeated POST pairs on same port without intervening SYN: 1",text)
+        self.assertIn("10.0/10.0/10.0",text)
+        self.assertIn("HTTP classes 2xx/3xx/4xx/5xx: 1/0/0/0",text)
+        self.assertNotIn(endpoint,text)
+        self.assertNotIn(device,text)
+        self.assertNotIn("1234",text)
+
+    def test_passive_mode_never_starts_bridge_or_routing(self):
+        args = ["launcher","--host","test-gateway","--existing-container","unused",
+                "--config-dir","/unused","--device","10.0.0.2","--listener","10.0.0.1",
+                "--control","192.168.0.10","--interface","wlan0","--passive-only"]
+        with patch.object(lab.sys,"argv",args), patch.object(lab.socket,"gethostname",return_value="test-gateway"), patch.object(lab.os,"geteuid",return_value=0), patch.object(lab,"passive_only") as passive, patch.object(lab,"cmd") as run:
+            lab.main()
+        passive.assert_called_once_with()
+        run.assert_not_called()
+
     def test_owner_write_private(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "secret"
