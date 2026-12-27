@@ -74,9 +74,15 @@ Observed output: 416 bytes and 417 bytes. Both distinct headlines and all six re
 
 Earlier observations: 27 captured successful responses yielded 88 records and seven field-name schemas. Commercial records included `al_code`, `al_name`, `al_op`, `al_paint`, `al_short`, `dest`, `dest_iata`, `dest_icao`; the initial general-aviation records did not. Ground state, track, vertical rate and altitude fields varied in presence. The protocol adapter must handle optional fields and must not assume the example schema is universal.
 
+## Timing and configured-device cold start
+
+- Repeated established-session synthetic test: no `Configuring...` interruption observed; a brief clock transition was reported on one short run.
+- Three-minute static repeated-record test: first control at about 8 s, updated probe at about 18 s, one control and 17 identical probes about 10 s apart. HA content remained visible without an idle clock, and normal flights resumed directly after scoped rollback. [Evidence](https://github.com/superdingo101/ha-flightwall-display/issues/1#issuecomment-8111862572). This is not indefinite-persistence evidence.
+- Configured-device cold start: flight-response path locally served synthetic data before the display was powered on; the display cycled connection/Wi-Fi screens and first requested a local response at about 124 s. The new `BOOT LOCAL PASS` headline appeared after reconnect, with six probes served. The temporary redirect was removed and ordinary flights returned following about 10 s of clock display. All test rules were removed. Ordinary vendor connectivity remained enabled, so this is not proof of offline boot or cold provisioning. [Evidence](https://github.com/superdingo101/ha-flightwall-display/issues/1#issuecomment-8111975644).
+
 ## Still open
 
-- Cold start without a previously served flight response in the test session; whether startup needs ordinary authorized vendor connectivity for configuration or assets remains unknown.
+- Cold start without ordinary vendor connectivity, factory provisioning, and the cause of the approximately two-minute reconnection interval remain unknown. The configured device cold-started successfully with local-only generated responses on the flight path, while other normal connectivity remained available.
 - Minimal field requirements, field-specific bounds, unsupported values, repeated updates, expiry, mixed record ordering and real-flight restoration.
 - Logo selection and user-authored graphics, layout read/apply/restore, hybrid row/slot overrides, and configurable mixed rotation.
 - Secure, explicitly authorized production network enrollment and bridge control interface; the temporary test setup is not a general installation method.
