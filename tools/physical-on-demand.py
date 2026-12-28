@@ -233,25 +233,27 @@ def route(root):
         require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077,
                 "unsafe controller lock")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        require(table not in tables(), "test table already exists")
-        class ObservedLease(lease.NftLease):
-            def start(self):
-                super().start()
-                try:
-                    self.apply(observer_batch(self.table, diagnostic))
-                except BaseException:
-                    self.close()
-                    raise
+        with lease.gateway_guard():
+            require(not any(t.startswith("flightwall_lab_") for t in tables()),
+                        "another FlightWall routing table already exists")
+            class ObservedLease(lease.NftLease):
+                def start(self):
+                    super().start()
+                    try:
+                        self.apply(observer_batch(self.table, diagnostic))
+                    except BaseException:
+                        self.close()
+                        raise
 
-        r = (ObservedLease if s.get("observe") is True else lease.NftLease)(config)
-        r.table = table
-        if config.api_hostname is not None:
-            say("Runtime hostname mode enabled")
-            lease.run(config, duration, route=r, stopped=lambda: stop,
-                      resolve=lambda hostname: hostname_lookup(
-                          hostname, diagnostic.destinations, lease.resolve_targets))
-        else:
-            lease.run(config, duration, route=r, stopped=lambda: stop)
+            r = (ObservedLease if s.get("observe") is True else lease.NftLease)(config)
+            r.table = table
+            if config.api_hostname is not None:
+                say("Runtime hostname mode enabled")
+                lease.run(config, duration, route=r, stopped=lambda: stop,
+                          resolve=lambda hostname: hostname_lookup(
+                              hostname, diagnostic.destinations, lease.resolve_targets))
+            else:
+                lease.run(config, duration, route=r, stopped=lambda: stop)
     finally:
         os.close(fd)
 
