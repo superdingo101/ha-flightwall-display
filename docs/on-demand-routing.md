@@ -41,7 +41,7 @@ Here the idle behavior changes at the gateway rather than in the bridge.
   inert empty/expired table for manual cleanup. An independent systemd runtime
   limit and cleanup procedure are still required for any physical experiment.
 
-## Physical preflight gates (not yet met)
+## Physical preflight gates
 
 Confirm nftables and the kernel support per-element timeout on the authorized
 Backup gateway, which is separate from the disposable HA host. Review existing
@@ -49,9 +49,9 @@ NAT rules, dedicated ingress, stable enrolled device source address, direct
 normal flight path, and current observed destination addresses using only
 redacted aggregate metadata. No guessing a vendor endpoint, broad destination
 wildcards, interception of TLS, replay of credentials, or persistent rules.
-The allowlist must be refreshed deliberately if the original endpoint changes;
-new unlisted addresses are left alone, so messages may not show until the
-configuration is reviewed. Do not run concurrent fixed-diversion probes.
+In static mode the allowlist must be refreshed deliberately if the original
+endpoint changes; new unlisted addresses are left alone. Optional hostname
+resolution is described below. Do not run concurrent fixed-diversion probes.
 
 Only install the controller and its configuration in a root-owned directory
 after reviewing the exact code and CI/review results. Never execute a
@@ -61,8 +61,71 @@ The configuration requires explicit interface, device IPv4, listener IPv4
 control private IPv4, enrolled display UUID, existing trusted public CA and
 private token file. Config and token must be root-owned mode 0600; the CA must
 be trusted and root-controlled. Do not share these settings or tokens in logs.
-The controller uses `/usr/sbin/nft` and `/usr/sbin/ip` and does not resolve
-upstream destinations. It does not change or install the bridge itself.
+The controller uses `/usr/sbin/nft` and `/usr/sbin/ip`. Static mode does not
+resolve upstream destinations. It does not change or install the bridge itself.
+
+## Optional hostname scope (follow-up laboratory proposal)
+
+The physical test identified the original flight endpoint hostname as
+`api.theflightwall.com`, with multiple public IPv4 addresses. The default
+static mode remains available unchanged in behavior. To opt in during a
+reviewed, bounded experiment, replace the root-controlled configuration's
+`destinations` key with `"api_hostname": "api.theflightwall.com"`.
+This is explicit authorization to use the trusted gateway system resolver's
+current answers for this one hostname, not arbitrary hostname enrollment.
+Resolve only after verifying that the device actually uses this hostname and
+that the gateway resolver is trusted and matches the device's DNS view.
+
+- Refresh via `/usr/bin/getent ahostsv4` every ten seconds, with a two-second
+  subprocess timeout. Retry failures after five seconds. Accept only one
+  to eight distinct public unicast IPv4 addresses; reject the whole result
+  if empty, malformed, nonpublic, too large, or failed. Repeated socket-type
+  rows are deduplicated.
+- Snapshot age is limited to fifteen seconds from the start of lookup.
+  This freshness limit is not an authoritative DNS TTL; the system resolver
+  may cache results. The kernel lease is additionally capped by that local
+  deadline, allowing for the bounded nft transaction. Replace old targets
+  atomically, never accumulate them. DNS failure clears the temporary set;
+  if clearing fails, the previous short kernel lease expires independently.
+- The hostname only selects destinations. The original ingress, device
+  IPv4 source, TCP port and local listener restrictions remain intact.
+  No diversion while idle, no DNS rewriting, no TLS interception, no vendor
+  HTTP calls. DNS queries by the gateway are the only added upstream operation
+  in this mode. DNS trust is a new dependency. If the device caches an older
+  or different destination, it may bypass a message; do not broaden the rule
+  to compensate. No support for IPv6 is implied.
+- Logs report counts and availability only, not raw addresses or payloads.
+  CI simulates address replacement, failure and recovery without external
+  network access. Live DNS changes and physical message delivery on the new
+  mode are still unverified.
+
+## Physical network acceptance (static multi-address scope)
+
+December 27, 2026; physical Mini, existing enrolled test HA and Backup gateway.
+Successful test snapshot:
+`96e52925b73290954dc21226440e670092618dfd`.
+The launcher resolved two A-record candidates and confirmed five ordinary
+flight POSTs on five new connections inside that exact scope. Both the scope
+and authenticated HTTPS enrollment passed; independent rollback was armed.
+
+| Phase | Native flight POSTs | Native HTTP 2xx | Local delivery |
+| --- | ---: | ---: | --- |
+| Idle baseline (35 s) | 3 | 3 | None |
+| Clear test | — | — | Served in 6.2 s |
+| Idle after explicit clear (45 s) | 5 | 5 | None |
+| Expiry test (45 s lifetime) | — | — | Served in 9.3 s |
+| Idle after expiry (45 s) | 4 | 4 | None |
+| After verified cleanup (55 s) | 6 | 6 | None |
+
+All three idle windows passed native routing and HTTP success with zero
+redirected input packets. No out-of-scope destinations were observed.
+Cleanup removed the temporary routing table; original bridge/enrollment
+were preserved. Post-cleanup native HTTP success passed; six new connections
+and no RST packets were recorded. Neither test message was visually checked
+during this remote run; earlier physical acceptance confirmed display text.
+HTTP 2xx proves native API exchange, not that any real aircraft were in the
+response. Only one of the two authorized addresses was used, so live endpoint
+switching and automatic hostname refresh remain separate acceptance gates.
 
 ## Acceptance sequence
 
