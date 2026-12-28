@@ -36,6 +36,9 @@ CLEAR_VISIBLE_HOLD = 10
 EXPIRY_TTL = 45
 EXPIRY_DELIVERY_WAIT = 40
 NATIVE_CHECK_SECONDS = 35
+MULTI_RECOVERY_SECONDS = 45
+API_HOST = 'api.theflightwall.com'
+DISCOVERY_SECONDS = 55
 RECOVERY_CAPTURE_SECONDS = 150
 POST_CLEANUP_SECONDS = 55
 COUNTER_NAMES = {"native_to_api", "native_from_api", "local_input"}
@@ -97,10 +100,22 @@ def stop_and_cleanup(root, unit):
     cleanup(root)
 
 
+def public_targets(values):
+    addresses = tuple(sorted(set(str(ipaddress.IPv4Address(v)) for v in values)))
+    require(1 <= len(addresses) <= 8 and
+            all(ipaddress.IPv4Address(v).is_global and not ipaddress.IPv4Address(v).is_multicast
+                for v in addresses), "expected one to eight public unicast API addresses")
+    return addresses
+
+
+def target_tuple(target):
+    return (target,) if isinstance(target, str) else tuple(target)
+
+
 def observer_batch(table, config):
     """Diagnostic counters only, in the same disposable rule table."""
-    require(len(config.destinations) == 1, "diagnostic requires one observed API target")
-    target = config.destinations[0]
+    addresses = public_targets(config.destinations)
+    target = addresses[0] if len(addresses) == 1 else "{ " + ", ".join(addresses) + " }"
     return (
         f"add counter ip {table} native_to_api\n"
         f"add counter ip {table} native_from_api\n"
@@ -218,6 +233,59 @@ def discover_target():
     say("Exact device/API destination scope: PASS")
     return str(addr)
 
+
+def resolve_api_ipv4():
+    # Use ordinary system resolution of the previously observed vendor
+    # hostname, not a new DNS service or an HTTP request to the vendor.
+    result = cmd("getent", "ahostsv4", API_HOST, timeout=8, check=False)
+    require(result.returncode == 0, "vendor hostname resolution failed")
+    rows = [line.split() for line in result.stdout.splitlines() if line.strip()]
+    require(rows and all(len(row) >= 2 and row[1] in ("STREAM", "DGRAM", "RAW")
+                         for row in rows), "unexpected resolver output")
+    return public_targets(row[0] for row in rows)
+
+
+def discover_targets():
+    begin = resolve_api_ipv4()
+    say(f"Vendor hostname: {API_HOST}")
+    say(f"Currently resolved public IPv4 candidates: {len(begin)}")
+    filters = passive_filters(DEVICE)
+    selected = {k: filters[k] for k in ("posts", "syn", "response_data", "http_2xx",
+                                        "http_3xx", "http_4xx", "http_5xx")}
+    verify_passive_filters(selected)
+    say(f"Watching ordinary device flight polls for {DISCOVERY_SECONDS}s...")
+    captures = capture_window(selected, DISCOVERY_SECONDS)
+    posts = [p for p in captures["posts"] if p[1] == DEVICE and p[4] == 80]
+    # Require two distinct connections rather than duplicate/retransmitted
+    # packets, and native response payload as well as the exact POST marker.
+    observed = {p[3] for p in posts}
+    flows = {(p[3], p[2]) for p in posts}
+    syn_flows = {(p[3], p[2]) for p in captures["syn"] if p[1] == DEVICE and p[4] == 80}
+    end = resolve_api_ipv4()
+    say(f"Observed flight POST packets: {len(posts)}")
+    say(f"Distinct observed flight destinations: {len(observed)}")
+    say(f"Distinct observed client connections: {len(flows)}")
+    say(f"Observed flight connection tuples with SYN: {len(flows & syn_flows)}")
+    require(all(len(packets) < 500 for packets in captures.values()),
+            "discovery capture reached its limit")
+    require(begin == end, "API addresses changed during discovery; no route enabled")
+    require(len(flows & syn_flows) >= 2 and observed <= set(begin),
+            "observed flight polls do not establish the resolved hostname scope; no route enabled")
+    evidence = correlate_native(captures, DEVICE, begin)
+    require(evidence["response_data"] > 0,
+            "no correlated native response payload; no route enabled")
+    say(f"Exact device/API hostname scope: PASS ({len(begin)} public addresses)")
+    say("All observed flight destinations are within this scope; no raw addresses printed.")
+    return begin
+
+
+def check_resolved_scope(target):
+    # A test is deliberately finite and does not dynamically widen its
+    # allowlist. If DNS changes, stop rather than diverting stale/new targets.
+    require(tuple(target_tuple(target)) == resolve_api_ipv4(),
+            "API address scope changed; no further messages will be sent")
+    say("Current API hostname scope revalidated: PASS")
+
 def bridge_request(c, ca, token, method="GET", body=None):
     ctx = ssl.create_default_context(cafile=str(ca))
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -309,21 +377,23 @@ def idle_status(c, ca, token, expected):
 def correlate_native(captures, device, target):
     # Match response metadata to an observed outbound flight POST on the same
     # IPv4 connection tuple, in timestamp order. This does not interpret bodies.
+    targets = set(target_tuple(target))
     requests = [p for p in captures["posts"]
-                if p[1] == device and p[3] == target and p[4] == 80]
+                if p[1] == device and p[3] in targets and p[4] == 80]
     earliest = {}
     for p in requests:
-        earliest[p[2]] = min(p[0], earliest.get(p[2], p[0]))
+        key = (p[3], p[2])
+        earliest[key] = min(p[0], earliest.get(key, p[0]))
     def count_incoming(name):
-        return sum(p[1] == target and p[2] == 80 and p[3] == device
-                   and p[4] in earliest and p[0] >= earliest[p[4]]
+        return sum(p[1] in targets and p[2] == 80 and p[3] == device
+                   and (p[1], p[4]) in earliest and p[0] >= earliest[p[1], p[4]]
                    for p in captures[name])
     return {"posts": len(requests), "response_data": count_incoming("response_data"),
             **{f"http_{digit}xx": count_incoming(f"http_{digit}xx") for digit in "2345"}}
 
 
-def observe_native(c, ca, token, table, target, name, expected):
-    say(f"=== {name}: CHECKING NORMAL FLIGHT TRAFFIC ({NATIVE_CHECK_SECONDS}s) ===")
+def observe_native(c, ca, token, table, target, name, expected, seconds=NATIVE_CHECK_SECONDS):
+    say(f"=== {name}: CHECKING NORMAL FLIGHT TRAFFIC ({seconds}s) ===")
     # Five-second lease plus margin, allowing the last local connection to end.
     time.sleep(7)
     start = idle_status(c, ca, token, expected)
@@ -332,8 +402,19 @@ def observe_native(c, ca, token, table, target, name, expected):
     filters = passive_filters(DEVICE)
     filters = {k: v for k, v in filters.items() if k in
                ("posts", "response_data", "http_2xx", "http_3xx", "http_4xx", "http_5xx")}
-    captures = capture_window(filters, NATIVE_CHECK_SECONDS)
+    captures = capture_window(filters, seconds)
     evidence = correlate_native(captures, DEVICE, target)
+    # Detect a hostname-scope change even when a subset of known addresses
+    # continues working. Never silently widen the diversion.
+    observed = {p[3] for p in captures["posts"] if p[1] == DEVICE and p[4] == 80}
+    outside = observed - set(target_tuple(target))
+    say(f"Distinct observed flight destinations inside scope: {len(observed - outside)}")
+    say(f"Distinct observed flight destinations outside scope: {len(outside)}")
+    if not isinstance(target, str):
+        for index, address in enumerate(target_tuple(target), 1):
+            per_address = correlate_native(captures, DEVICE, address)
+            say(f"  Scoped API {index}: POSTs={per_address['posts']}, "
+                f"HTTP 2xx={per_address['http_2xx']}, 5xx={per_address['http_5xx']}")
     active, after = observations(table)
     finish = idle_status(c, ca, token, expected)
     deltas = counter_delta(before, after)
@@ -346,7 +427,8 @@ def observe_native(c, ca, token, table, target, name, expected):
         "/".join(str(evidence[f"http_{digit}xx"]) for digit in "2345"))
     say(f"Redirected INPUT packets in idle window: {deltas['local_input']}")
     say("Local bridge delivery unchanged: " + ("YES" if local_unchanged else "NO"))
-    routing_pass = (not active and deltas["native_to_api"] > 0
+    bounded = all(len(packets) < 500 for packets in captures.values())
+    routing_pass = (bounded and not active and deltas["native_to_api"] > 0
                     and deltas["native_from_api"] > 0 and deltas["local_input"] == 0
                     and evidence["posts"] > 0 and evidence["response_data"] > 0
                     and local_unchanged)
@@ -355,16 +437,20 @@ def observe_native(c, ca, token, table, target, name, expected):
     if evidence["http_4xx"] or evidence["http_5xx"]:
         say(f"{name} HTTP: upstream error-status packet observed")
     say(f"{name} HTTP SUCCESS: " + ("PASS" if http_success else "INCONCLUSIVE"))
+    if not isinstance(target, str):
+        require(not outside, "flight destination outside verified scope; no further messages")
     return routing_pass, http_success
 
 
-def automatic_test(c, ca, token, table, target):
+def automatic_test(c, ca, token, table, target, recovery_seconds=NATIVE_CHECK_SECONDS):
     say("=== AUTOMATIC SHORT TEST; DO NOT RUN THE HA SCRIPT ===")
     say("Watch the display. This test sends two labeled synthetic messages.")
     status = bridge_request(c, ca, token)
     results = [observe_native(c, ca, token, table, target, "BASELINE", status)]
     require(results[0][0], "native baseline not established; no message sent")
     status = idle_status(c, ca, token, status)
+    if not isinstance(target, str):
+        check_resolved_scope(target)
     say(f"=== CLEAR TEST MESSAGE (up to {CLEAR_DELIVERY_WAIT}s to catch a poll; clear {CLEAR_VISIBLE_HOLD}s after delivery) ===")
     _, before = observations(table)
     receipt = mutate(c, ca, token, status, "PUT", line1="CLEAR TEST",
@@ -377,9 +463,11 @@ def automatic_test(c, ca, token, table, target):
             status.get("revision") == receipt["revision"],
             "clear-test message already expired or changed")
     cleared = mutate(c, ca, token, status, "DELETE")
-    results.append(observe_native(c, ca, token, table, target, "AFTER EXPLICIT CLEAR", cleared))
+    results.append(observe_native(c, ca, token, table, target, "AFTER EXPLICIT CLEAR", cleared, seconds=recovery_seconds))
     require(results[-1][0], "native recovery not established; expiry test deferred")
     status = idle_status(c, ca, token, cleared)
+    if not isinstance(target, str):
+        check_resolved_scope(target)
     say(f"=== EXPIRY TEST MESSAGE ({EXPIRY_TTL}-second total lifetime) ===")
     _, before = observations(table)
     deadline = time.monotonic() + EXPIRY_TTL + 5
@@ -396,7 +484,7 @@ def automatic_test(c, ca, token, table, target):
         time.sleep(1)
     else:
         raise PreflightError("automatic message expiry not observed")
-    results.append(observe_native(c, ca, token, table, target, "AFTER AUTOMATIC EXPIRY", status))
+    results.append(observe_native(c, ca, token, table, target, "AFTER AUTOMATIC EXPIRY", status, seconds=recovery_seconds))
     say("=== NATIVE ROUTING EVIDENCE ===")
     say("All three idle windows, native routing: " +
         ("PASS" if all(routing for routing, _ in results) else "INCONCLUSIVE"))
@@ -425,13 +513,14 @@ def recovery_phase(captures, device, target, begin, end, name):
     inbound = [p for p in window["tcp80"] if p[3] == device and p[2] == 80]
     posts = [p for p in window["posts"] if p[1] == device and p[4] == 80]
     evidence = correlate_native(window, device, target)
-    other = [p for p in posts if p[3] != target]
+    targets = set(target_tuple(target))
+    other = [p for p in posts if p[3] not in targets]
     say(f"=== {name} ===")
     say(f"Observation window: {end-begin:.1f}s")
     say(f"All outbound TCP80 packets: {len(outbound)}")
     say(f"All incoming TCP80 packets: {len(inbound)}")
-    say(f"Outbound TCP80 packets to enrolled API target: {sum(p[3] == target for p in outbound)}")
-    say(f"Outbound TCP80 packets to other destinations: {sum(p[3] != target for p in outbound)}")
+    say(f"Outbound TCP80 packets to enrolled API target: {sum(p[3] in targets for p in outbound)}")
+    say(f"Outbound TCP80 packets to other destinations: {sum(p[3] not in targets for p in outbound)}")
     say(f"New TCP80 connection SYN packets: {len(window['syn'])}")
     say(f"Flight POST packets to enrolled API target: {evidence['posts']}")
     say(f"Flight POST packets to other destinations: {len(other)}")
@@ -683,6 +772,7 @@ def main():
     ap.add_argument("--interface", required=True)
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
+    modes.add_argument("--multi-test", action="store_true", help="verified hostname multi-address clear/expiry test")
     modes.add_argument("--recovery-test", action="store_true", help="single message and continuous recovery observation")
     modes.add_argument("--passive-only", action="store_true", help="read-only poll cadence and connection investigation")
     a = ap.parse_args()
@@ -766,23 +856,23 @@ def main():
         with tempfile.TemporaryDirectory(prefix="flightwall-build-") as build:
             Path(build, "Dockerfile").write_text(dockerfile)
             cmd("docker", "build", "-t", image, build, timeout=600)
-    target = discover_target()
+    target = discover_targets() if a.multi_test else discover_target()
     ident = secrets.token_hex(8)
-    if a.automatic or a.recovery_test:
+    if a.automatic or a.recovery_test or a.multi_test:
         table = "flightwall_lab_" + ident
         require(table not in tables(), "diagnostic table name already in use")
-        config = SimpleNamespace(destinations=(target,), device=DEVICE, interface=INTERFACE,
+        config = SimpleNamespace(destinations=target_tuple(target), device=DEVICE, interface=INTERFACE,
                                  listener=LISTENER, device_port=c["device_port"])
         # Check support on the actual gateway before starting a bridge or
         # adding any rule; this invocation only validates an atomic batch.
         cmd(NFT, "-c", "-f", "-", data=f"create table ip {table}\n" +
             observer_batch(table, config))
         say("Scoped diagnostic counter rules (check only): PASS")
-        verify_passive_filters(recovery_filters(DEVICE) if a.recovery_test else passive_filters(DEVICE))
+        verify_passive_filters(recovery_filters(DEVICE) if a.recovery_test or a.multi_test else passive_filters(DEVICE))
     # Root-owned staging; original container, configuration, CA, and HA enrollment untouched.
     root = Path(tempfile.mkdtemp(prefix="flightwall-on-demand.", dir="/run"))
     unit = "flightwall-on-demand-" + ident
-    owner_write(root / "scope.json", json.dumps({"id": ident, "observe": a.automatic or a.recovery_test}))
+    owner_write(root / "scope.json", json.dumps({"id": ident, "observe": a.automatic or a.recovery_test or a.multi_test}))
     script = root / "runner.py"
     shutil.copyfile(__file__, script)
     os.chmod(script, 0o600)
@@ -794,12 +884,13 @@ def main():
     owner_write(root / "ca.pem", ca.read_text())
     owner_write(root / "route.json", json.dumps({
         "interface": INTERFACE, "device": DEVICE, "listener": LISTENER,
-        "device_port": c["device_port"], "destinations": [target],
+        "device_port": c["device_port"], "destinations": list(target_tuple(target)),
         "control": CONTROL, "control_port": c["control_port"],
         "display_id": c["display_id"], "ca_file": str(root / "ca.pem"),
         "token_file": str(root / "token"),
     }))
     armed = False
+    diagnostic_started = False
     try:
         say("=== ARM INDEPENDENT ROLLBACK ===")
         # Both the independently scheduled rollback and the service's stop
@@ -831,7 +922,7 @@ def main():
             "/usr/bin/python3", "-I", str(script), "route", str(root))
         for _ in range(10):
             if "flightwall_lab_" + ident in tables():
-                if not (a.automatic or a.recovery_test):
+                if not (a.automatic or a.recovery_test or a.multi_test):
                     break
                 try:
                     observations("flightwall_lab_" + ident)
@@ -842,7 +933,12 @@ def main():
         else:
             raise PreflightError("controller failed to arm")
         if a.recovery_test:
+            diagnostic_started = True
             recovery_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target)
+        elif a.multi_test:
+            diagnostic_started = True
+            automatic_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target,
+                           recovery_seconds=MULTI_RECOVERY_SECONDS)
         elif a.automatic:
             automatic_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target)
         else:
@@ -872,8 +968,16 @@ def main():
                     say(line)
         shutil.rmtree(root)
         say("Original bridge and HA enrollment preserved.")
-    if a.recovery_test:
-        post_cleanup_recovery(target)
+        # Include a final read-only window on normal or inconclusive tests,
+        # but do not make Ctrl-C wait for more diagnostics.
+        error = sys.exc_info()[1]
+        if diagnostic_started and (error is None or isinstance(error, PreflightError)):
+            try:
+                post_cleanup_recovery(target)
+            except (PreflightError, OSError, ValueError, subprocess.SubprocessError):
+                if error is None:
+                    raise
+                say("Post-cleanup observation unavailable; verified cleanup remains in effect.")
 
 if __name__ == "__main__":
     try:
