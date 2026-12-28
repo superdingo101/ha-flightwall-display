@@ -169,6 +169,71 @@ async def test_unavailable_bridge_and_recovery(hass, local_bridge):
     assert hass.states.get(contact).state == "off"
 
 
+@pytest.mark.parametrize("expires_while_unloaded", [False, True])
+async def test_reload_reads_live_message_without_reset_or_replay(hass, local_bridge, expires_while_unloaded):
+    """Reload against the same independent bridge; never reset its TTL."""
+    state, now, _, _, device_client = local_bridge
+    entry = await setup_entry(hass, local_bridge)
+    device = get_device(hass, entry)
+    registry = er.async_get(hass)
+    desired = registry.async_get_entity_id("sensor", DOMAIN, f"{entry.unique_id}_desired_state")
+    contact = registry.async_get_entity_id("binary_sensor", DOMAIN, f"{entry.unique_id}_contact")
+    await hass.services.async_call(DOMAIN, "show_message", {
+        "device_id": device.id, "line1": "Reload test", "duration": 60,
+    }, blocking=True)
+    payload = await poll(device_client)
+    assert payload["f"][0]["orig"] == "RELOAD TEST"
+    initial = state.status()
+    assert initial["revision"] == initial["last_served_revision"] == 1
+    assert initial["remaining_seconds"] == 60
+    epoch = initial["epoch"]
+    old_coordinator = entry.runtime_data
+    now[0] += 15
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.NOT_LOADED
+    assert state.status()["remaining_seconds"] == 45
+    assert state.status()["revision"] == 1
+    now[0] += 45 if expires_while_unloaded else 10
+    assert await poll(device_client) == ({"v": 1, "f": []} if expires_while_unloaded else payload)
+    before_reload = state.status()
+    assert before_reload["epoch"] == epoch
+    assert before_reload["revision"] == (2 if expires_while_unloaded else 1)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.runtime_data is not old_coordinator
+    assert get_device(hass, entry).id == device.id
+    # The fresh coordinator must read the bridge, not replay a stale message.
+    assert state.status() == before_reload
+    observed = hass.states.get(desired)
+    assert observed.state == ("idle" if expires_while_unloaded else "message")
+    assert observed.attributes["revision"] == before_reload["revision"]
+    assert observed.attributes["last_served_revision"] == before_reload["last_served_revision"]
+    assert observed.attributes["remaining_seconds"] == (0 if expires_while_unloaded else 35)
+    assert hass.states.get(contact).state == "on"
+
+    if not expires_while_unloaded:
+        now[0] += 34
+        assert await poll(device_client) == payload
+        now[0] += 1
+        assert await poll(device_client) == {"v": 1, "f": []}
+        await entry.runtime_data.async_refresh()
+        assert hass.states.get(desired).state == "idle"
+        assert state.status()["revision"] == 2
+    # Actions still work on the same enrolled device after reloading.
+    await hass.services.async_call(DOMAIN, "show_message", {
+        "device_id": device.id, "line1": "After reload", "duration": 20,
+    }, blocking=True)
+    assert (await poll(device_client))["f"][0]["orig"] == "AFTER RELOAD"
+    assert state.status()["revision"] == 3
+    await hass.services.async_call(DOMAIN, "clear_message", {"device_id": device.id}, blocking=True)
+    assert state.status()["revision"] == 4
+    assert state.status()["epoch"] == epoch
+    assert await poll(device_client) == {"v": 1, "f": []}
+
+
 async def test_reconfigure_same_identity(hass, local_bridge):
     entry = await setup_entry(hass, local_bridge)
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id})
