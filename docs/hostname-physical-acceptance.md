@@ -34,3 +34,44 @@ Do not merge this lab branch into the production integration. Do not claim
 visual rendering from delivery telemetry. Continue to separately verify
 controller/bridge crash, HA restart, network interruption and long-duration
 reliability before considering permanent deployment.
+
+## Live hostname acceptance result
+
+Owner-reported physical gateway test, December 27, 2026, at reviewed
+`731bbc4b94821ba5305328e70f9625307fd70a23`:
+
+- The 31 launcher tests passed on Backup.
+- Baseline, after-clear, and after-expiry native API routing and HTTP success
+  passed (3, 5, and 4 matched 2xx packets respectively).
+- Local message delivery observed at 5.1s and 9.2s.
+- 21 successful runtime hostname lookups, 5 while diversion was reported active;
+  initial two-address scope remained stable.
+- Temporary route table removed; post-cleanup native exchange and HTTP success
+  passed (6 matched 2xx packets).
+- Visual rendering was not verified during this remote run. A real-world DNS
+  address change was not observed.
+
+## Next bounded acceptance: bridge crash
+
+The opt-in `--bridge-crash-test` mode uses the same dynamic hostname
+configuration, owner enrollment, short leases, and independent rollback.
+Only after a healthy native baseline, authenticated synthetic message delivery,
+and verified active redirected INPUT does it SIGKILL the immutable Docker ID
+of its own temporary no-restart bridge. The original bridge is not restarted,
+modified or killed. It never kills the controller during this experiment.
+
+After an approximately seven-second grace period following the completed kill
+and process-state check, it requires an inactive diversion and observes native
+traffic for 55 seconds, while the same controller PID is active and the bridge
+is still stopped with exit code 137 and no restart. The test requires positive
+native forwarding in both directions, correlated HTTP success and zero
+redirected INPUT packets; observed flight destinations must remain within the
+preflight scope. The recovery must be observed before the original 180-second
+message TTL could have expired. It then performs the usual verified cleanup
+and post-cleanup observation. No clear action, firmware modification, forced
+device disconnection, vendor HTTP forwarding, or DNS rewriting is used.
+
+This checks fail-open recovery from bridge loss with the controller alive.
+It is not a controller-crash test and does not establish an exact recovery
+latency or physical rendering. A DNS change, an upstream outage, or insufficient
+device polling can yield inconclusive results.
