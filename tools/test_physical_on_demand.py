@@ -79,14 +79,15 @@ class LauncherTests(unittest.TestCase):
     def test_main_order_and_start_failure_cleanup(self):
         from contextlib import ExitStack
         from types import SimpleNamespace
-        for failed, automatic, recovery, multi, hostname in (
-            (False,False,False,False,False),(True,False,False,False,False),
-            (False,True,False,False,False),(True,True,False,False,False),
-            (False,False,True,False,False),(True,False,True,False,False),
-            (False,False,False,True,False),(True,False,False,True,False),
-            (False,False,False,False,True),(True,False,False,False,True),
+        for failed, automatic, recovery, multi, hostname, crash in (
+            (False,False,False,False,False,False),(True,False,False,False,False,False),
+            (False,True,False,False,False,False),(True,True,False,False,False,False),
+            (False,False,True,False,False,False),(True,False,True,False,False,False),
+            (False,False,False,True,False,False),(True,False,False,True,False,False),
+            (False,False,False,False,True,False),(True,False,False,False,True,False),
+            (False,False,False,False,False,True),(True,False,False,False,False,True),
         ):
-            with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi, hostname=hostname), tempfile.TemporaryDirectory() as d:
+            with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi, hostname=hostname, crash=crash), tempfile.TemporaryDirectory() as d:
                 base = Path(d)
                 config = base / "config"
                 config.mkdir()
@@ -134,7 +135,7 @@ class LauncherTests(unittest.TestCase):
                     elif a[:3] == ("systemd-run", "--unit", unit):
                         route_cfg = json.loads((root / "route.json").read_text())
                         scope_cfg = json.loads((root / "scope.json").read_text())
-                        if hostname:
+                        if hostname or crash:
                             self.assertEqual(route_cfg["api_hostname"], lab.API_HOST)
                             self.assertNotIn("destinations", route_cfg)
                             self.assertEqual(scope_cfg["observer_targets"], ["1.1.1.1", "8.8.8.8"])
@@ -161,6 +162,9 @@ class LauncherTests(unittest.TestCase):
                     argv.append("--multi-test")
                 if hostname:
                     argv.append("--hostname-test")
+                if crash:
+                    argv.append("--bridge-crash-test")
+                crash_test = unittest.mock.MagicMock()
                 auto = unittest.mock.MagicMock()
                 recover = unittest.mock.MagicMock()
                 def post_cleanup(*args):
@@ -177,6 +181,7 @@ class LauncherTests(unittest.TestCase):
                         (lab, "discover_targets", lambda: ("1.1.1.1","8.8.8.8")),
                         (lab, "verify_status", lambda *a: None), (lab, "say", lambda *a: None),
                         (lab, "automatic_test", auto), (lab, "recovery_test", recover),
+                        (lab, "bridge_crash_test", crash_test),
                         (lab, "post_cleanup_recovery", post_cleanup), (lab, "observations", lambda *a: (False,{})),
                         (lab.time, "sleep", lambda *a: None), (lab.secrets, "token_hex", lambda _: ident),
                         (lab.tempfile, "mkdtemp", lambda **kw: str(root)),
@@ -197,12 +202,109 @@ class LauncherTests(unittest.TestCase):
                 route = next(i for i, a in enumerate(events) if a[:3] == ("systemd-run", "--unit", unit))
                 self.assertLess(arm, bridge)
                 self.assertLess(bridge, route)
-                if automatic or recovery or multi or hostname:
+                if automatic or recovery or multi or hostname or crash:
                     self.assertLess(events.index((lab.NFT,"-c","-f","-")),arm)
                 self.assertEqual(auto.call_count, int((automatic or multi or hostname) and not failed))
                 self.assertEqual(recover.call_count, int(recovery and not failed))
-                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname) and not failed))
+                self.assertEqual(crash_test.call_count, int(crash and not failed))
+                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname or crash) and not failed))
                 self.assertIn(("systemctl", "stop", unit+"-rollback.timer"), events)
+
+    def test_crash_guard_requires_original_controller_and_killed_bridge(self):
+        container = "a" * 64
+        for pid, state in [
+            ("123", (container, "false", "137", "0")),
+            ("124", (container, "false", "137", "0")),
+            ("123", (container, "true", "0", "1")),
+            ("123", (container, "false", "0", "0")),
+            ("123", ("b" * 64, "false", "137", "0")),
+        ]:
+            with self.subTest(pid=pid,state=state), patch.object(lab, "controller_pid", return_value=pid), patch.object(lab, "bridge_process_state", return_value=state):
+                if pid == "123" and state == (container, "false", "137", "0"):
+                    lab.crash_guard("temporary", "123", container)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.crash_guard("temporary", "123", container)
+
+    def test_bridge_process_metadata_validation(self):
+        container = "a" * 64
+        for output, valid in [
+            (f"{container} true 0 0", True),
+            (f"{container} false 137 0", True),
+            ("original true 0 0", False),
+            (f"{container} unexpected 0 0", False),
+            (f"{container} false -1 0", False),
+        ]:
+            with self.subTest(output=output), patch.object(lab, "cmd", return_value=subprocess.CompletedProcess([], 0, output, "")):
+                if valid:
+                    self.assertEqual(lab.bridge_process_state("temporary"), tuple(output.split()))
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.bridge_process_state("temporary")
+
+    def test_bridge_crash_requires_delivery_and_native_recovery_before_cleanup(self):
+        from contextlib import ExitStack
+        container = "a" * 64
+        unit = "flightwall-on-demand-0123456789abcdef"
+        table = "flightwall_lab_0123456789abcdef"
+        target = ("1.1.1.1", "8.8.8.8")
+        idle = {"epoch": "e", "revision": 0, "desired_state": "idle"}
+        message = {"epoch": "e", "revision": 1, "desired_state": "message"}
+        low = {"native_to_api": 10, "native_from_api": 10, "local_input": 0}
+        diverted = {**low, "local_input": 6}
+        native = {"native_to_api": 20, "native_from_api": 20, "local_input": 6}
+        for case in ("pass", "bad_baseline", "wrong_scope", "undelivered", "inactive",
+                     "no_redirect", "lease_retained", "controller_restarted", "no_http",
+                     "outside_scope", "local_packets", "expired", "scope_changed"):
+            with self.subTest(case=case), ExitStack() as stack:
+                caps = {k: [] for k in lab.recovery_filters(lab.DEVICE)}
+                if case == "outside_scope":
+                    caps["posts"] = [(1, lab.DEVICE, 1234, "9.9.9.9", 80)]
+                evidence = dict(posts=2, response_data=2, http_2xx=int(case != "no_http"))
+                def fake_guard(*args):
+                    if case == "controller_restarted":
+                        raise lab.PreflightError("controller stopped")
+                def revalidate(*args):
+                    if case == "scope_changed" and check.call_count > 1:
+                        raise lab.PreflightError("scope changed")
+                mock = unittest.mock.Mock
+                check = mock(side_effect=revalidate)
+                command = mock()
+                served = mock(side_effect=lab.PreflightError("undelivered") if case == "undelivered" else None)
+                mutation = mock(return_value=message)
+                for attr, value in {
+                    "bridge_request": mock(side_effect=[idle, message]),
+                    "observe_native": mock(return_value=(True, case != "bad_baseline")),
+                    "idle_status": mock(return_value=idle),
+                    "check_resolved_scope": check,
+                    "controller_pid": mock(return_value="123"),
+                    "bridge_process_state": mock(return_value=(container, "true", "0", "0")),
+                    "crash_guard": mock(side_effect=fake_guard),
+                    "observations": mock(side_effect=[
+                        (False, low), (case != "inactive", low if case == "no_redirect" else diverted),
+                        (case == "lease_retained", diverted),
+                        (False, {**native, "local_input": 7} if case == "local_packets" else native)]),
+                    "mutate": mutation, "wait_served": served, "cmd": command,
+                    "capture_window": mock(return_value=caps),
+                    "recovery_phase": mock(return_value=evidence), "say": mock(),
+                }.items():
+                    stack.enter_context(patch.object(lab, attr, value))
+                stack.enter_context(patch.object(lab.time, "sleep"))
+                stack.enter_context(patch.object(lab.time, "monotonic", side_effect=[0, 10, 181 if case == "expired" else 80]))
+                args = ({}, None, "test-token", table, target, lab.OLD if case == "wrong_scope" else unit)
+                if case == "pass":
+                    lab.bridge_crash_test(*args)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.bridge_crash_test(*args)
+                if case in ("bad_baseline", "wrong_scope", "undelivered", "inactive", "no_redirect"):
+                    command.assert_not_called()
+                else:
+                    command.assert_called_once_with("docker", "kill", "--signal=KILL", container, timeout=15)
+                    mutation.assert_called_once()
+                    self.assertEqual(mutation.call_args.args[4], "PUT")
+                    self.assertEqual(mutation.call_args.kwargs["ttl_seconds"], 180)
+                    self.assertEqual(served.call_count, 1)
 
     def test_hostname_diagnostics_do_not_replace_controller_config(self):
         from dataclasses import make_dataclass
