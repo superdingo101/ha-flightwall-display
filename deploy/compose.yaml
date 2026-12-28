@@ -1,0 +1,54 @@
+# Draft companion deployment contract. Stage with pull/config; do not start
+# on a real gateway until installation, certificate and rollback gates pass.
+name: flightwall-display
+services:
+  bridge:
+    image: ghcr.io/superdingo101/flightwall-bridge:${FLIGHTWALL_VERSION:?Set a reviewed release version}
+    network_mode: host
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    volumes:
+      - type: bind
+        source: ${FLIGHTWALL_ROOT:?Set the staged absolute config root}/bridge
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"
+  routing:
+    image: ghcr.io/superdingo101/flightwall-routing:${FLIGHTWALL_VERSION:?Set a reviewed release version}
+    network_mode: host
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    depends_on:
+      - bridge
+    volumes:
+      - type: bind
+        source: ${FLIGHTWALL_ROOT:?Set the staged absolute config root}/routing
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${FLIGHTWALL_ROOT:?Set the staged absolute config root}/state
+        target: /state
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"
