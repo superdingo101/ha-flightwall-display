@@ -5,8 +5,10 @@ local HTTP stand-ins, never real upstream traffic, credentials or captured data.
 """
 from dataclasses import replace
 import http.server
+import importlib.util
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import threading
@@ -60,7 +62,9 @@ def check():
             cmd('ip', 'addr', 'add', target + '/32', 'dev', 'lo')
             inside('ip', 'route', 'add', target + '/32', 'via', '10.42.0.1')
         for host, port, marker in (('93.184.216.34', 80, 'NORMAL'), ('93.184.216.35', 80, 'OTHER'),
-                                   ('93.184.216.34', 443, 'PORT443'), ('10.42.0.1', 18080, 'LOCAL')):
+                                   ('93.184.216.34', 443, 'PORT443'), ('10.42.0.1', 18080, 'LOCAL'),
+                                   ('10.42.0.1', 18081, 'CONTROL'),
+                                   ('93.184.216.34', 18081, 'OTHERCONTROL')):
             server = http.server.ThreadingHTTPServer((host, port), Handler)
             server.marker = marker
             servers.append(server)
@@ -117,6 +121,42 @@ def check():
         tables = json.loads(cmd('nft', '-j', 'list', 'tables'))
         assert not any(x.get('table', {}).get('name') == route.table for x in tables['nftables'])
         print('Kernel dynamic scope replacement, clear on DNS loss, expiry and cleanup: PASS')
+        # Exercise the exact launcher fault in isolation. Loopback-originated
+        # requests to one invented local control port alone must time out.
+        spec = importlib.util.spec_from_file_location("lab", Path(__file__).resolve().parents[3] /
+                                                      "tools/physical-on-demand.py")
+        lab = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lab)
+        route = NftLease(cfg)
+        route.start()
+        lab.verify_local_control_route(cfg.control)
+        def local_poll(address, port):
+            return subprocess.run(["curl", "--noproxy", "*", "--silent", "--fail",
+                                   "--max-time", "1", "-X", "POST", f"http://{address}:{port}/v2/flights"],
+                                  capture_output=True, text=True, timeout=3)
+        assert local_poll(cfg.control, cfg.control_port).stdout == "CONTROL"
+        batch = lab.control_outage_batch(route.table, cfg.control, cfg.control_port, seconds=8)
+        route.apply(batch)
+        assert lab.control_outage_state(route.table) == (True, 0)
+        assert local_poll(cfg.control, cfg.control_port).returncode == 28
+        enabled, dropped = lab.control_outage_state(route.table)
+        assert enabled and dropped > 0
+        assert local_poll(cfg.control, cfg.device_port).stdout == "LOCAL"
+        assert local_poll("93.184.216.34", cfg.control_port).stdout == "OTHERCONTROL"
+        poll("CONTROL", target=cfg.control, port=cfg.control_port)
+        poll("NORMAL")
+        poll("OTHER", target="93.184.216.35")
+        assert lab.control_outage_state(route.table)[0]
+        deadline = time.monotonic() + 12
+        while lab.control_outage_state(route.table)[0]:
+            assert time.monotonic() < deadline
+            time.sleep(.2)
+        assert local_poll(cfg.control, cfg.control_port).stdout == "CONTROL"
+        route.close()
+        tables = json.loads(cmd("nft", "-j", "list", "tables"))
+        assert not any(x.get("table", {}).get("name") == route.table for x in tables["nftables"])
+        print("Kernel scoped local control timeout, unrelated address/port/peer isolation, automatic expiry and cleanup: PASS")
+
     finally:
         route.close()
         for server in servers:
