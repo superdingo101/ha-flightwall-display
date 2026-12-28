@@ -8,7 +8,8 @@ No permanent startup, firmware changes, vendor proxy or credential removal.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
 import http.client
 import os
@@ -299,10 +300,28 @@ def remove_member(entry, service):
     docker('rm', cid)
 
 
+@contextmanager
+def certificate_guard_until(deadline):
+    """Wait for a running manual/automatic renewal without killing its bridge."""
+    with ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(certs.certificate_guard())
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
+            else:
+                break
+        yield
+
+
 def cleanup(entry, source):
     # Stop the routing process first, irrespective of certificate health.
     remove_member(entry, 'routing')
-    # If renewal metadata is unexpected, still stop the verified bridge.
+    deadline = time.monotonic() + 320
+    # If renewal metadata is unexpected, still stop the verified bridge
+    # after obtaining the certificate transaction lock.
     # Leave the marker and report incomplete cleanup rather than deleting
     # unknown systemd units or certificate generations.
     try:
@@ -312,12 +331,15 @@ def cleanup(entry, source):
             owned_table(remove=True)
         owned_units(source)
         systemctl('stop', installer.TIMER)
-        deadline = time.monotonic() + 320
         while unit_properties(installer.SERVICE)['ActiveState'] not in ('inactive', 'failed'):
             require(time.monotonic() < deadline, 'renewal still running')
             time.sleep(1)
     finally:
-        remove_member(entry, 'bridge')
+        # A manual early renewal may not be a systemd service. Keep the
+        # bridge alive until the shared certificate lock is free; native
+        # routing is already restored. If waiting fails, retain the receipt.
+        with certificate_guard_until(deadline):
+            remove_member(entry, 'bridge')
     with certs.certificate_guard():
         require(not members(entry), 'trial containers remain')
         certs.no_container_mounts(ROOT)
@@ -399,6 +421,7 @@ def main(argv=None):
     start.add_argument('--routing-digest', required=True)
     start.add_argument('--seconds', type=int, default=900)
     sub.add_parser('status')
+    sub.add_parser('renew', help='explicit early leaf renewal during a trial')
     sub.add_parser('stop')
     rollback = sub.add_parser('rollback')
     rollback.add_argument('--nonce', required=True)
@@ -408,25 +431,39 @@ def main(argv=None):
         clean_environment()
         os.umask(0o077)
         source = Path(__file__).resolve().parent
-        with lifecycle_lock():
-            entry = read_marker()
-            if args.action == 'trial':
-                try:
-                    trial(source, args)
-                except ERRORS:
-                    # Only this transaction may be rolled back. A failure
-                    # before marker creation must not touch any existing service.
-                    if entry is None and (created := read_marker()) is not None:
-                        cleanup(created, installer.TOOLS)
-                    raise
-            elif args.action == 'status':
-                print('No recorded trial.' if entry is None else
-                      'Recorded trial; verified project members: ' +
-                      (', '.join(sorted(members(entry))) or 'none'))
-            elif entry is not None and (args.action == 'stop' or entry['nonce'] == args.nonce):
-                cleanup(entry, installer.TOOLS)
-            else:
-                print('No matching trial; nothing changed.')
+        with ExitStack() as certificate_operation:
+            with lifecycle_lock():
+                entry = read_marker()
+                if args.action == 'trial':
+                    try:
+                        trial(source, args)
+                    except ERRORS:
+                        # Only this transaction may be rolled back. A failure
+                        # before marker creation must not touch any existing service.
+                        if entry is None and (created := read_marker()) is not None:
+                            cleanup(created, installer.TOOLS)
+                        raise
+                elif args.action == 'status':
+                    print('No recorded trial.' if entry is None else
+                          'Recorded trial; verified project members: ' +
+                          (', '.join(sorted(members(entry))) or 'none'))
+                elif args.action == 'renew':
+                    require(entry is not None, 'no recorded trial')
+                    current = members(entry, starting=True)
+                    require(set(current) == set(SERVICES) and
+                            all(m['State']['Running'] for m in current.values()),
+                            'trial is no longer running')
+                    # Hand off from lifecycle lock to the certificate lock:
+                    # rollback can stop routing immediately but cannot remove
+                    # the bridge until this certificate transaction releases it.
+                    certs.safe_path(ROOT)
+                    certificate_operation.enter_context(certs.certificate_guard())
+                elif entry is not None and (args.action == 'stop' or entry['nonce'] == args.nonce):
+                    cleanup(entry, installer.TOOLS)
+                else:
+                    print('No matching trial; nothing changed.')
+            if args.action == 'renew':
+                renewal._renew_locked(ROOT, force=True)
     except ERRORS:
         print('Lifecycle operation not completed. Check recorded trial, rollback timer and '
               'container/systemd status. Do not run an old lab script or delete credentials. '

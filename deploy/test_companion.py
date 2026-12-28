@@ -1,5 +1,6 @@
 """Lifecycle tests: synthetic Docker/systemd metadata, no real device access."""
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+import errno
 import io
 import json
 import os
@@ -246,6 +247,65 @@ class LifecycleTests(unittest.TestCase):
                         [call[0] for call in actions.mock_calls].index('systemctl'))
         self.assertFalse(c.marker_path().exists())
         self.assertEqual(credential.read_bytes(), b'unchanged')
+
+    def test_cleanup_waits_for_manual_certificate_transaction_before_stopping_bridge(self):
+        stage.write_json(c.marker_path(), ENTRY, 0o600)
+        actions = Mock()
+        actions.members.return_value = {}
+        actions.table.return_value = False
+        actions.props.return_value = {'ActiveState': 'inactive'}
+        guard = Mock(side_effect=[OSError(errno.EADDRINUSE, 'busy'), nullcontext(), nullcontext()])
+        with patch.object(certs, 'certificate_guard', guard), patch.object(c.time, 'sleep') as sleep, \
+                patch.object(c, 'remove_member', actions.remove), patch.object(c, 'owned_table', actions.table), \
+                patch.object(c, 'owned_units', actions.units), patch.object(c, 'systemctl', actions.systemctl), \
+                patch.object(c, 'unit_properties', actions.props), patch.object(c, 'members', actions.members), \
+                patch.object(certs, 'no_container_mounts', actions.mounts), patch('sys.stdout', new=io.StringIO()):
+            def check_sleep(_):
+                # Routing stopped, but bridge must still be running.
+                actions.remove.assert_called_once_with(ENTRY, 'routing')
+            sleep.side_effect = check_sleep
+            c.cleanup(ENTRY, self.source)
+        sleep.assert_called_once()
+        self.assertEqual([item.args[1] for item in actions.remove.call_args_list], ['routing', 'bridge'])
+        self.assertFalse(c.marker_path().exists())
+
+    def test_busy_certificate_transaction_timeout_retains_bridge_and_receipt(self):
+        stage.write_json(c.marker_path(), ENTRY, 0o600)
+        with patch.object(certs, 'certificate_guard', side_effect=OSError(errno.EADDRINUSE, 'busy')), \
+                patch.object(c.time, 'monotonic', side_effect=[0, 321]), \
+                patch.object(c, 'remove_member') as remove, patch.object(c, 'owned_table'), \
+                patch.object(c, 'owned_units'), patch.object(c, 'systemctl'), \
+                patch.object(c, 'unit_properties', return_value={'ActiveState': 'inactive'}), \
+                self.assertRaises(OSError):
+            c.cleanup(ENTRY, self.source)
+        remove.assert_called_once_with(ENTRY, 'routing')
+        self.assertEqual(c.read_marker(), ENTRY)
+
+    def test_explicit_renewal_is_scoped_to_live_trial(self):
+        with patch.object(c, 'clean_environment'), patch.object(c.os, 'geteuid', return_value=0), \
+                patch.object(c.renewal, '_renew_locked') as renew, patch('sys.stdout', new=io.StringIO()), \
+                patch('sys.stderr', new=io.StringIO()):
+            self.assertEqual(c.main(['renew']), 1)
+            renew.assert_not_called()
+            stage.write_json(c.marker_path(), ENTRY, 0o600)
+            held = set()
+            @contextmanager
+            def guard(which):
+                held.add(which)
+                try:
+                    yield
+                finally:
+                    held.remove(which)
+            def verify_handoff(*args, **kwargs):
+                self.assertEqual(held, {'certificate'})
+            renew.side_effect = verify_handoff
+            with patch.object(c, 'members', return_value={s: self.container(s) for s in c.SERVICES}), \
+                    patch.object(c, 'lifecycle_lock', side_effect=lambda: guard('lifecycle')), \
+                    patch.object(certs, 'certificate_guard', side_effect=lambda: guard('certificate')):
+                self.assertEqual(c.main(['renew']), 0)
+            renew.assert_called_once_with(self.root, force=True)
+            self.assertEqual(held, set())
+            self.assertEqual(c.read_marker(), ENTRY)
 
     def test_cleanup_refuses_unowned_unit_but_removes_bridge_and_keeps_receipt(self):
         stage.write_json(c.marker_path(), ENTRY, 0o600)

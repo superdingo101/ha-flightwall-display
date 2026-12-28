@@ -192,8 +192,18 @@ Use the disposable HA automation to check message display, replacement,
 expiry and explicit clear. Verify normal native flight API exchanges after
 each idle transition and after rollback. An authenticated status probe, an
 empty routing set and HTTP success do not establish what appeared on the
-screen. If testing renewal, use the previously documented deliberate early
-renewal command while sufficient trial time remains.
+screen. If testing renewal, deliberately force an early leaf replacement with the same scoped
+lifecycle command (while sufficient trial time remains):
+
+```sh
+sudo python3 -B -E -s /usr/local/lib/flightwall-display/companion.py renew
+```
+
+This validates the recorded trial under the lifecycle lock and hands off to
+the shared certificate transaction lock. If an automatic or manual renewal
+is running, rollback can stop routing first, then wait for the certificate
+lock before stopping the bridge. If the wait cannot complete, the receipt remains for recovery,
+and the bounded controller no longer renews diversion leases.
 
 For status or early stop, the same installed command is used:
 
@@ -206,7 +216,7 @@ Stop and deadline rollback remove only exact project containers matching the
 recorded image IDs, service labels and bind mounts. The controller is stopped
 first; its table is removed only with the persisted owning marker verified.
 The renewal timer is stopped, its active check allowed to finish, then the
-bridge is removed. No image, enrollment, CA key, old lab service, other
+bridge is removed under the certificate transaction lock. No image, enrollment, CA key, old lab service, other
 container, unrelated nft table or conntrack entry is removed. A stale timer
 with a different transaction ID is a no-op. A reboot abandons the trial
 because neither container restarts and the renewal timer is not enabled;

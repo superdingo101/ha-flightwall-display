@@ -171,63 +171,68 @@ def recover_pending(root, pending, data, network, current):
 def renew(root, *, force=False):
     certs.safe_path(root)
     with certs.certificate_guard():
-        certs.check_mounts(root)
+        _renew_locked(root, force=force)
+
+
+def _renew_locked(root, *, force=False):
+    """Caller holds the shared certificate transaction lock."""
+    certs.check_mounts(root)
+    data, network = certs.read_snapshot(root, root)
+    certs.verify_pki(root, network, check_time=True)
+    current = fingerprint(certs.cert_path(root))
+    pending = root.with_name(root.name + PENDING_SUFFIX)
+    if pending.exists() or pending.is_symlink():
+        recover_pending(root, pending, data, network, current)
         data, network = certs.read_snapshot(root, root)
-        certs.verify_pki(root, network, check_time=True)
         current = fingerprint(certs.cert_path(root))
-        pending = root.with_name(root.name + PENDING_SUFFIX)
-        if pending.exists() or pending.is_symlink():
-            recover_pending(root, pending, data, network, current)
-            data, network = certs.read_snapshot(root, root)
-            current = fingerprint(certs.cert_path(root))
-        certs.require(certs.valid_for(certs.ca_path(root), 366 * certs.DAY),
-                      'CA rotation required before leaf renewal')
-        # Never start a stopped/disabled installation. A timer may run
-        # while the service is deliberately stopped: leave all files alone.
-        if not force and certs.valid_for(certs.cert_path(root), 30 * certs.DAY):
-            print('Certificate renewal not due. No changes.')
-            return
-        epoch = wait_probe(root, network, data, current)
-        pending.mkdir(mode=0o700)
-        attempted = False
-        try:
-            candidate = pending / 'tls'
-            candidate.mkdir(mode=0o755)
-            candidate.chmod(0o755)
-            stage.generate_leaf(root / 'pki', candidate, network['control'], work=pending)
-            os.chown(candidate / 'key.pem', certs.BRIDGE_UID, certs.BRIDGE_UID)
-            expected = check_leaf(candidate, root, network)
-            sync_pair(candidate)
-            certs.fsync_directory(pending)
-            certs.fsync_directory(pending.parent)
-            # State owner-id may be created by routing; all other files
-            # must be unchanged and the same bridge still authenticated.
-            latest, _ = certs.read_snapshot(root, root)
-            certs.require({k: v for k, v in latest.items() if k != 'state/owner-id'} ==
-                          {k: v for k, v in data.items() if k != 'state/owner-id'},
-                          'installation changed during certificate preparation')
-            wait_probe(root, network, data, current, epoch)
-            attempted = True
-            sync_exchange(root, pending)
-            wait_probe(root, network, data, expected, epoch)
-        except BaseException:
-            if attempted:
-                # The syscall may have succeeded before an fsync error.
-                # Identify which complete generation is on disk before
-                # exchanging again; never overwrite uncertain material.
-                actual = fingerprint(certs.cert_path(root))
-                if actual == expected:
-                    certs.require(check_leaf(pending / 'tls', root, network) == current,
-                                  'previous TLS generation changed')
-                    sync_exchange(root, pending)
-                else:
-                    certs.require(actual == current, 'uncertain active TLS generation')
-                wait_probe(root, network, data, current)
-                print('Renewal failed; previous live certificate verified.', flush=True)
-            remove_pending(pending)
-            raise
+    certs.require(certs.valid_for(certs.ca_path(root), 366 * certs.DAY),
+                  'CA rotation required before leaf renewal')
+    # Never start a stopped/disabled installation. A timer may run
+    # while the service is deliberately stopped: leave all files alone.
+    if not force and certs.valid_for(certs.cert_path(root), 30 * certs.DAY):
+        print('Certificate renewal not due. No changes.')
+        return
+    epoch = wait_probe(root, network, data, current)
+    pending.mkdir(mode=0o700)
+    attempted = False
+    try:
+        candidate = pending / 'tls'
+        candidate.mkdir(mode=0o755)
+        candidate.chmod(0o755)
+        stage.generate_leaf(root / 'pki', candidate, network['control'], work=pending)
+        os.chown(candidate / 'key.pem', certs.BRIDGE_UID, certs.BRIDGE_UID)
+        expected = check_leaf(candidate, root, network)
+        sync_pair(candidate)
+        certs.fsync_directory(pending)
+        certs.fsync_directory(pending.parent)
+        # State owner-id may be created by routing; all other files
+        # must be unchanged and the same bridge still authenticated.
+        latest, _ = certs.read_snapshot(root, root)
+        certs.require({k: v for k, v in latest.items() if k != 'state/owner-id'} ==
+                      {k: v for k, v in data.items() if k != 'state/owner-id'},
+                      'installation changed during certificate preparation')
+        wait_probe(root, network, data, current, epoch)
+        attempted = True
+        sync_exchange(root, pending)
+        wait_probe(root, network, data, expected, epoch)
+    except BaseException:
+        if attempted:
+            # The syscall may have succeeded before an fsync error.
+            # Identify which complete generation is on disk before
+            # exchanging again; never overwrite uncertain material.
+            actual = fingerprint(certs.cert_path(root))
+            if actual == expected:
+                certs.require(check_leaf(pending / 'tls', root, network) == current,
+                              'previous TLS generation changed')
+                sync_exchange(root, pending)
+            else:
+                certs.require(actual == current, 'uncertain active TLS generation')
+            wait_probe(root, network, data, current)
+            print('Renewal failed; previous live certificate verified.', flush=True)
         remove_pending(pending)
-        print('Leaf renewed and authenticated HTTPS verified; CA, message state and routing unchanged.')
+        raise
+    remove_pending(pending)
+    print('Leaf renewed and authenticated HTTPS verified; CA, message state and routing unchanged.')
 
 
 def main(argv=None):
