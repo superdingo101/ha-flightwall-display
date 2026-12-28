@@ -82,9 +82,13 @@ OS package resolution currently uses Debian bookworm repositories; full
 reproducible OS dependency locks and software bill of materials are future
 release hardening, not a claim made by this draft.
 
-No PR or normal branch push publishes images. The manually dispatched
-candidate publication job is restricted to the project repository and an
-explicit rc tag, for example `v0.1.0-rc.1`. The separate write-permission job
+No PR or normal branch push publishes images. Candidate publication is
+restricted to the project repository and an explicit rc tag, for example
+`v0.1.0-rc.1` pushed by the authorized owner after exact-head review. Tag
+creation triggers the candidate build even before the workflow exists on
+the default branch; manual dispatch at an rc tag is also supported once
+the workflow is available on the default branch. Do not create a candidate
+tag before approval. The separate write-permission job
 loads exactly the two tested archives from each architecture, checks
 architecture and source commit labels, pushes per-run staging images, then
 creates paired multi-architecture candidate tags in GHCR by digest.
