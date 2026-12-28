@@ -79,8 +79,8 @@ class LauncherTests(unittest.TestCase):
     def test_main_order_and_start_failure_cleanup(self):
         from contextlib import ExitStack
         from types import SimpleNamespace
-        for failed, automatic, recovery in ((False,False,False),(True,False,False),(False,True,False),(True,True,False),(False,False,True),(True,False,True)):
-            with self.subTest(failed=failed, automatic=automatic, recovery=recovery), tempfile.TemporaryDirectory() as d:
+        for failed, automatic, recovery, multi in ((False,False,False,False),(True,False,False,False),(False,True,False,False),(True,True,False,False),(False,False,True,False),(True,False,True,False),(False,False,False,True),(True,False,False,True)):
+            with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi), tempfile.TemporaryDirectory() as d:
                 base = Path(d)
                 config = base / "config"
                 config.mkdir()
@@ -141,6 +141,8 @@ class LauncherTests(unittest.TestCase):
                     argv.append("--automatic")
                 if recovery:
                     argv.append("--recovery-test")
+                if multi:
+                    argv.append("--multi-test")
                 auto = unittest.mock.MagicMock()
                 recover = unittest.mock.MagicMock()
                 def post_cleanup(*args):
@@ -154,6 +156,7 @@ class LauncherTests(unittest.TestCase):
                         (lab.os, "geteuid", lambda: 0), (lab.socket, "socket", unittest.mock.MagicMock()),
                         (lab, "cmd", fake_cmd), (lab, "tables", lambda: table_set.copy()),
                         (lab, "discover_target", lambda: "93.184.216.34"),
+                        (lab, "discover_targets", lambda: ("1.1.1.1","8.8.8.8")),
                         (lab, "verify_status", lambda *a: None), (lab, "say", lambda *a: None),
                         (lab, "automatic_test", auto), (lab, "recovery_test", recover),
                         (lab, "post_cleanup_recovery", post_cleanup), (lab, "observations", lambda *a: (False,{})),
@@ -176,11 +179,11 @@ class LauncherTests(unittest.TestCase):
                 route = next(i for i, a in enumerate(events) if a[:3] == ("systemd-run", "--unit", unit))
                 self.assertLess(arm, bridge)
                 self.assertLess(bridge, route)
-                if automatic or recovery:
+                if automatic or recovery or multi:
                     self.assertLess(events.index((lab.NFT,"-c","-f","-")),arm)
-                self.assertEqual(auto.call_count, int(automatic and not failed))
+                self.assertEqual(auto.call_count, int((automatic or multi) and not failed))
                 self.assertEqual(recover.call_count, int(recovery and not failed))
-                self.assertEqual(events.count(("post-cleanup",)), int(recovery and not failed))
+                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi) and not failed))
                 self.assertIn(("systemctl", "stop", unit+"-rollback.timer"), events)
 
     def test_observer_only_scoped_forward_counters(self):
@@ -192,8 +195,14 @@ class LauncherTests(unittest.TestCase):
         self.assertIn('iifname "wlan0" ip saddr 10.0.0.2 ip daddr 10.0.0.1 tcp dport 18080 ct status dnat counter name local_input', batch)
         for forbidden in ("dnat to", "snat", "drop", "redirect", "flush", "delete"):
             self.assertNotIn(forbidden, batch)
-        with self.assertRaises(lab.PreflightError):
-            lab.observer_batch("unused", SimpleNamespace(destinations=("1.1.1.1","8.8.8.8")))
+        cfg.destinations=("1.1.1.1","8.8.8.8")
+        multi=lab.observer_batch("unused",cfg)
+        self.assertIn("ip daddr { 1.1.1.1, 8.8.8.8 } tcp dport 80 counter name native_to_api",multi)
+        self.assertIn("ip saddr { 1.1.1.1, 8.8.8.8 } ip daddr 10.0.0.2",multi)
+        for invalid in ((),("192.168.0.1",),("224.0.0.1",),tuple(f"8.8.8.{i}" for i in range(1,10))):
+            cfg.destinations=invalid
+            with self.assertRaises(lab.PreflightError):
+                lab.observer_batch("unused",cfg)
 
     def test_observations_parse_native_counters_and_active_set(self):
         for elems in ([], ["93.184.216.34"]):
@@ -393,6 +402,93 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(lab.PreflightError):
                 lab.post_cleanup_recovery("93.184.216.34")
             capture.assert_not_called()
+
+    def test_resolution_deduplicates_and_rejects_private_addresses(self):
+        for output, expected in [
+            ("8.8.8.8 STREAM api.theflightwall.com\n8.8.8.8 DGRAM\n1.1.1.1 STREAM\n",("1.1.1.1","8.8.8.8")),
+            ("10.0.0.1 STREAM\n",None),
+            ("",None),
+            ("8.8.8.8 UNKNOWN\n",None),
+        ]:
+            with self.subTest(output=output), patch.object(lab,"cmd",return_value=subprocess.CompletedProcess([],0,output,"")) as cmd:
+                if expected is None:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.resolve_api_ipv4()
+                else:
+                    self.assertEqual(lab.resolve_api_ipv4(),expected)
+                self.assertEqual(cmd.call_args.args,("getent","ahostsv4","api.theflightwall.com"))
+
+    def test_discovery_requires_observed_destinations_in_stable_dns_snapshot(self):
+        device="10.0.0.2"
+        targets=("1.1.1.1","8.8.8.8")
+        cases=[
+            (targets,targets,targets,True),
+            (targets,targets,("1.1.1.1","9.9.9.9"),False),
+            (targets,("1.1.1.1",),targets,False),
+            (targets,targets,("1.1.1.1",),True),
+        ]
+        for first,second,observed,passed in cases:
+            caps={k: [] for k in lab.passive_filters(device)}
+            # Even one observed destination can match two distinct verified flows.
+            posts=[(10+i,device,1234+i,observed[i%len(observed)],80) for i in range(2)]
+            caps["posts"]=posts
+            caps["syn"]=[(p[0]-.1,*p[1:]) for p in posts]
+            caps["response_data"]=[(p[0]+.1,p[3],80,device,p[2]) for p in posts]
+            with self.subTest(observed=observed,resolution=second), patch.object(lab,"resolve_api_ipv4",side_effect=[first,second]), patch.object(lab,"capture_window",return_value=caps), patch.object(lab,"verify_passive_filters"), patch.object(lab,"say"):
+                if passed:
+                    self.assertEqual(lab.discover_targets(),first)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.discover_targets()
+
+    def test_discovery_rejects_repeated_post_without_distinct_connection(self):
+        device="10.0.0.2"
+        targets=("1.1.1.1","8.8.8.8")
+        caps={k:[] for k in lab.passive_filters(device)}
+        post=(10,device,1234,targets[0],80)
+        caps["posts"]=[post,post]
+        caps["syn"]=[(9,*post[1:])]
+        caps["response_data"]=[(11,targets[0],80,device,1234)]
+        with patch.object(lab,"resolve_api_ipv4",return_value=targets), patch.object(lab,"capture_window",return_value=caps), patch.object(lab,"verify_passive_filters"), patch.object(lab,"say"):
+            with self.assertRaises(lab.PreflightError):
+                lab.discover_targets()
+
+    def test_correlates_multiple_endpoints_without_confusing_equal_client_ports(self):
+        device="10.0.0.2"
+        targets=("1.1.1.1","8.8.8.8")
+        caps={k:[] for k in lab.passive_filters(device)}
+        caps["posts"]=[(10,device,1234,targets[0],80),(20,device,1234,targets[1],80)]
+        caps["response_data"]=[(11,targets[0],80,device,1234),
+                              (19,targets[1],80,device,1234),
+                              (21,targets[1],80,device,1234)]
+        caps["http_2xx"]=[caps["response_data"][0]]
+        caps["http_5xx"]=[caps["response_data"][2]]
+        self.assertEqual(lab.correlate_native(caps,device,targets),
+            {"posts":2,"response_data":2,"http_2xx":1,"http_3xx":0,"http_4xx":0,"http_5xx":1})
+
+    def test_current_resolution_must_match_initial_scope_before_activation(self):
+        targets=("1.1.1.1","8.8.8.8")
+        with patch.object(lab,"resolve_api_ipv4",return_value=targets), patch.object(lab,"say"):
+            lab.check_resolved_scope(targets)
+        with patch.object(lab,"resolve_api_ipv4",return_value=("9.9.9.9",)), patch.object(lab,"say"):
+            with self.assertRaises(lab.PreflightError):
+                lab.check_resolved_scope(targets)
+
+    def test_native_observation_reports_and_rejects_outside_scope(self):
+        device="10.0.0.2"
+        targets=("1.1.1.1","8.8.8.8")
+        caps={k:[] for k in lab.passive_filters(device)}
+        caps["posts"]=[(10,device,1234,targets[0],80),(11,device,2345,"9.9.9.9",80)]
+        caps["response_data"]=[(12,targets[0],80,device,1234)]
+        caps["http_2xx"]=caps["response_data"]
+        base={"native_to_api":0,"native_from_api":0,"local_input":0}
+        after={"native_to_api":5,"native_from_api":5,"local_input":0}
+        with patch.object(lab,"capture_window",return_value=caps), patch.object(lab,"idle_status",return_value={"last_served_revision":1}), patch.object(lab,"observations",side_effect=[(False,base),(False,after)]), patch.object(lab.time,"sleep"), patch.object(lab,"say") as say:
+            with self.assertRaisesRegex(lab.PreflightError,"outside verified scope"):
+                lab.observe_native({},None,"invented","unused",targets,"TEST",{})
+            report="\n".join(x.args[0] for x in say.call_args_list)
+            self.assertIn("Distinct observed flight destinations outside scope: 1",report)
+            self.assertNotIn("9.9.9.9",report)
 
     def test_passive_filters_scoped_and_status_classes(self):
         filters = lab.passive_filters("10.0.0.2")
