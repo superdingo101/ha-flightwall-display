@@ -79,8 +79,14 @@ class LauncherTests(unittest.TestCase):
     def test_main_order_and_start_failure_cleanup(self):
         from contextlib import ExitStack
         from types import SimpleNamespace
-        for failed, automatic, recovery, multi in ((False,False,False,False),(True,False,False,False),(False,True,False,False),(True,True,False,False),(False,False,True,False),(True,False,True,False),(False,False,False,True),(True,False,False,True)):
-            with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi), tempfile.TemporaryDirectory() as d:
+        for failed, automatic, recovery, multi, hostname in (
+            (False,False,False,False,False),(True,False,False,False,False),
+            (False,True,False,False,False),(True,True,False,False,False),
+            (False,False,True,False,False),(True,False,True,False,False),
+            (False,False,False,True,False),(True,False,False,True,False),
+            (False,False,False,False,True),(True,False,False,False,True),
+        ):
+            with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi, hostname=hostname), tempfile.TemporaryDirectory() as d:
                 base = Path(d)
                 config = base / "config"
                 config.mkdir()
@@ -126,6 +132,16 @@ class LauncherTests(unittest.TestCase):
                     elif a[:3] == ("docker", "rm", "-f"):
                         containers.remove(unit)
                     elif a[:3] == ("systemd-run", "--unit", unit):
+                        route_cfg = json.loads((root / "route.json").read_text())
+                        scope_cfg = json.loads((root / "scope.json").read_text())
+                        if hostname:
+                            self.assertEqual(route_cfg["api_hostname"], lab.API_HOST)
+                            self.assertNotIn("destinations", route_cfg)
+                            self.assertEqual(scope_cfg["observer_targets"], ["1.1.1.1", "8.8.8.8"])
+                        else:
+                            self.assertNotIn("api_hostname", route_cfg)
+                            self.assertIn("destinations", route_cfg)
+                            self.assertNotIn("observer_targets", scope_cfg)
                         if failed:
                             raise subprocess.CalledProcessError(1, a)
                         table_set.add(table)
@@ -143,6 +159,8 @@ class LauncherTests(unittest.TestCase):
                     argv.append("--recovery-test")
                 if multi:
                     argv.append("--multi-test")
+                if hostname:
+                    argv.append("--hostname-test")
                 auto = unittest.mock.MagicMock()
                 recover = unittest.mock.MagicMock()
                 def post_cleanup(*args):
@@ -179,12 +197,45 @@ class LauncherTests(unittest.TestCase):
                 route = next(i for i, a in enumerate(events) if a[:3] == ("systemd-run", "--unit", unit))
                 self.assertLess(arm, bridge)
                 self.assertLess(bridge, route)
-                if automatic or recovery or multi:
+                if automatic or recovery or multi or hostname:
                     self.assertLess(events.index((lab.NFT,"-c","-f","-")),arm)
-                self.assertEqual(auto.call_count, int((automatic or multi) and not failed))
+                self.assertEqual(auto.call_count, int((automatic or multi or hostname) and not failed))
                 self.assertEqual(recover.call_count, int(recovery and not failed))
-                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi) and not failed))
+                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname) and not failed))
                 self.assertIn(("systemctl", "stop", unit+"-rollback.timer"), events)
+
+    def test_hostname_diagnostics_do_not_replace_controller_config(self):
+        from dataclasses import make_dataclass
+        Config = make_dataclass("Config", ["api_hostname", "destinations"])
+        cfg = Config(lab.API_HOST, ())
+        diagnostic = lab.diagnostic_config(cfg, {"observe": True, "observer_targets": ["8.8.8.8", "1.1.1.1"]})
+        self.assertEqual(cfg.destinations, ())
+        self.assertEqual(diagnostic.destinations, ("1.1.1.1", "8.8.8.8"))
+        with self.assertRaises(lab.PreflightError):
+            lab.diagnostic_config(cfg, {"observe": False, "observer_targets": ["1.1.1.1"]})
+        with self.assertRaises(lab.PreflightError):
+            lab.diagnostic_config(cfg, {"observe": True, "observer_targets": ["10.0.0.1"]})
+        fixed = Config(None, ("1.1.1.1",))
+        self.assertIs(lab.diagnostic_config(fixed, {}), fixed)
+
+    def test_hostname_lookup_reports_only_counts_not_addresses(self):
+        with patch.object(lab, "say") as say:
+            for results, label in [(("1.1.1.1",), "matches"), (("8.8.8.8",), "changed")]:
+                resolve = unittest.mock.Mock(return_value=results)
+                self.assertEqual(lab.hostname_lookup(lab.API_HOST, ("1.1.1.1",), resolve), results)
+                resolve.assert_called_once_with(lab.API_HOST)
+                self.assertEqual(say.call_args.args[0], f"Controller API lookup: 1 public addresses; initial scope {label}")
+
+    def test_hostname_log_evidence_requires_active_lookup(self):
+        lines = ["Controller API lookup: 2 public addresses; initial scope matches",
+                 "Local message diversion active",
+                 "Controller API lookup: 2 public addresses; initial scope matches",
+                 "Normal flight routing restored for new connections",
+                 "Controller API lookup: 2 public addresses; initial scope matches"]
+        self.assertEqual(lab.hostname_log_evidence(lines), (3, 1, False))
+        self.assertEqual(lab.hostname_log_evidence(lines[:2]), (1, 0, False))
+        self.assertEqual(lab.hostname_log_evidence(lines + ["API hostname scope unavailable; normal routing"]), (3, 1, True))
+        self.assertEqual(lab.hostname_log_evidence(lines + ["Controller API lookup: 1 public addresses; initial scope changed"]), (4, 1, True))
 
     def test_observer_only_scoped_forward_counters(self):
         from types import SimpleNamespace
