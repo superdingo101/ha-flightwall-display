@@ -32,6 +32,14 @@ LISTENER = ""
 CONTROL = ""
 INTERFACE = ""
 DURATION = 300
+SOAK_DURATION = 1500
+SOAK_ABORT_SECONDS = 1400
+SOAK_MIN_SECONDS = 900
+SOAK_NATIVE_SECONDS = 55
+SOAK_CLEAR_TTL = 75
+SOAK_EXPIRY_TTL = 65
+SOAK_HOLD = 10
+SOAK_SEQUENCE = ("CLEAR", "REPLACE", "EXPIRE") * 3
 CLEAR_TTL = 60
 CLEAR_DELIVERY_WAIT = 45
 CLEAR_VISIBLE_HOLD = 10
@@ -192,12 +200,25 @@ def hostname_log_evidence(lines):
     return lookups, active_lookups, unstable
 
 
+def route_duration(scope):
+    # Only the explicit root-owned finite soak mode extends the lab lifetime.
+    # No caller-controlled arbitrary duration and no change to retry/lease TTL.
+    soak = scope.get("soak", False)
+    require(type(soak) is bool, "invalid soak mode")
+    require(not soak or (scope.get("observe") is True and "observer_targets" in scope),
+            "soak requires scoped hostname observation")
+    return SOAK_DURATION if soak else DURATION
+
+
 def route(root):
     # Import only staged, root-owned reviewed source.
     sys.path.insert(0, str(root / "bridge"))
     from routing import lease
     s, _, table = load_scope(root)
     config = lease.Settings.load(str(root / "route.json"))
+    duration = route_duration(s)
+    require(not s.get("soak") or config.api_hostname == API_HOST,
+            "soak requires the authorized hostname")
     lease.verify_ingress(config)
     diagnostic = diagnostic_config(config, s)
     stop = False
@@ -226,11 +247,11 @@ def route(root):
         r.table = table
         if config.api_hostname is not None:
             say("Runtime hostname mode enabled")
-            lease.run(config, DURATION, route=r, stopped=lambda: stop,
+            lease.run(config, duration, route=r, stopped=lambda: stop,
                       resolve=lambda hostname: hostname_lookup(
                           hostname, diagnostic.destinations, lease.resolve_targets))
         else:
-            lease.run(config, DURATION, route=r, stopped=lambda: stop)
+            lease.run(config, duration, route=r, stopped=lambda: stop)
     finally:
         os.close(fd)
 
@@ -443,7 +464,21 @@ def correlate_native(captures, device, target):
             **{f"http_{digit}xx": count_incoming(f"http_{digit}xx") for digit in "2345"}}
 
 
-def observe_native(c, ca, token, table, target, name, expected, seconds=NATIVE_CHECK_SECONDS):
+def distinct_success_flows(captures, device, target):
+    """Count matched successful connection tuples, not packet markers."""
+    targets = set(target_tuple(target))
+    earliest = {}
+    for ts, src, sport, dst, dport in captures["posts"]:
+        if src == device and dst in targets and dport == 80:
+            key = (dst, sport)
+            earliest[key] = min(ts, earliest.get(key, ts))
+    return len({(src, dport) for ts, src, sport, dst, dport in captures["http_2xx"]
+                if src in targets and sport == 80 and dst == device
+                and (src, dport) in earliest and ts >= earliest[src, dport]})
+
+
+def observe_native(c, ca, token, table, target, name, expected, seconds=NATIVE_CHECK_SECONDS,
+                   min_success_flows=0):
     say(f"=== {name}: CHECKING NORMAL FLIGHT TRAFFIC ({seconds}s) ===")
     # Five-second lease plus margin, allowing the last local connection to end.
     time.sleep(7)
@@ -485,6 +520,11 @@ def observe_native(c, ca, token, table, target, name, expected, seconds=NATIVE_C
                     and local_unchanged)
     say(f"{name} ROUTING: " + ("PASS" if routing_pass else "INCONCLUSIVE"))
     http_success = routing_pass and evidence["http_2xx"] > 0
+    if min_success_flows:
+        flows = distinct_success_flows(captures, DEVICE, target)
+        say(f"Distinct matched HTTP 2xx connection tuples: {flows}")
+        http_success = (http_success and flows >= min_success_flows
+                        and not evidence["http_4xx"] and not evidence["http_5xx"])
     if evidence["http_4xx"] or evidence["http_5xx"]:
         say(f"{name} HTTP: upstream error-status packet observed")
     say(f"{name} HTTP SUCCESS: " + ("PASS" if http_success else "INCONCLUSIVE"))
@@ -1231,19 +1271,178 @@ def control_outage_test(c, ca, token, table, target, unit):
 
 
 
-def post_cleanup_recovery(target):
+def soak_scope_health(unit, *, final=False):
+    result = cmd("journalctl", "-u", unit, "--no-pager", "-o", "cat", timeout=5)
+    lookups, active_lookups, unstable = hostname_log_evidence(result.stdout.splitlines())
+    require(lookups >= 1 and not unstable, "controller hostname scope changed or unavailable")
+    if final:
+        require(lookups >= 2 and active_lookups >= 1,
+                "runtime hostname refresh during diversion not established")
+
+
+def soak_active_status(status, receipt, sent, acknowledged, ttl, now):
+    remaining = status.get("remaining_seconds")
+    require(status.get("epoch") == receipt["epoch"]
+            and status.get("revision") == receipt["revision"]
+            and status.get("desired_state") == "message"
+            and status.get("last_served_revision") == receipt["revision"]
+            and type(remaining) in (int, float) and math.isfinite(remaining)
+            and 0 < remaining <= ttl
+            and ttl - (now - sent) - 3 <= remaining <= ttl - (now - acknowledged) + 3,
+            "soak message revision, delivery or original deadline changed")
+
+
+def soak_test(c, ca, token, table, target, unit):
+    say("=== EXTENDED RELIABILITY SOAK; DO NOT RUN THE HA SCRIPT ===")
+    say(f"Planned cycles: {len(SOAK_SEQUENCE)}; minimum active test runtime: {SOAK_MIN_SECONDS // 60} minutes.")
+    require(re.fullmatch(r"flightwall-on-demand-[0-9a-f]{16}", unit)
+            and unit != OLD and table == "flightwall_lab_" + unit.rsplit("-", 1)[1],
+            "unexpected temporary soak scope")
+    started = time.monotonic()
+    pid = controller_pid(unit)
+    container = bridge_process_state(unit)
+    require(container[1:] == ("true", "0", "0"), "temporary bridge not freshly running")
+
+    def guard():
+        require(time.monotonic() - started < SOAK_ABORT_SECONDS, "soak runtime budget exceeded")
+        rollback_timer_guard(unit)
+        require(controller_pid(unit) == pid and bridge_process_state(unit) == container,
+                "temporary bridge or controller changed during soak")
+
+    def scope_guard():
+        guard()
+        check_resolved_scope(target)
+        soak_scope_health(unit)
+
+    def native(name, expected):
+        require(all(observe_native(c, ca, token, table, target, name, expected,
+                                   seconds=SOAK_NATIVE_SECONDS, min_success_flows=2)),
+                "soak native routing or HTTP success not established")
+        scope_guard()
+        idle = idle_status(c, ca, token, expected)
+        require(idle.get("remaining_seconds") == 0, "idle state retains a message deadline")
+        return idle
+
+    def send(status, line, ttl):
+        # Recheck hostname scope and the exact prior revision before every
+        # mutation, including a replacement. No unknown-outcome retry.
+        scope_guard()
+        active, before = observations(table)
+        require(active == (status["desired_state"] == "message"),
+                "unexpected diversion before soak message")
+        sent = time.monotonic()
+        receipt = mutate(c, ca, token, status, "PUT", line1=line,
+                         line2="LOCAL SOAK", ttl_seconds=ttl)
+        acknowledged = time.monotonic()
+        wait_served(c, ca, token, receipt, table, before, CLEAR_DELIVERY_WAIT)
+        guard()
+        actual = bridge_request(c, ca, token)
+        soak_active_status(actual, receipt, sent, acknowledged, ttl, time.monotonic())
+        active, after = observations(table)
+        require(active and counter_delta(before, after)["local_input"] > 0,
+                "soak physical diversion not established")
+        return receipt, sent, acknowledged, ttl
+
+    def active_after_hold(message):
+        time.sleep(SOAK_HOLD)
+        guard()
+        status = bridge_request(c, ca, token)
+        soak_active_status(status, *message, time.monotonic())
+        active, _ = observations(table)
+        require(active, "soak active diversion disappeared before hold completed")
+        return status
+
+    def wait_expiry(message):
+        receipt, sent, acknowledged, ttl = message
+        while True:
+            guard()
+            now = time.monotonic()
+            require(now < acknowledged + ttl + 8, "soak expiry deadline missed")
+            status = bridge_request(c, ca, token)
+            now = time.monotonic()
+            if status.get("desired_state") == "idle":
+                require(status.get("epoch") == receipt["epoch"]
+                        and status.get("revision") == receipt["revision"] + 1
+                        and status.get("last_served_revision") == receipt["revision"]
+                        and status.get("remaining_seconds") == 0
+                        and sent + ttl - 2 <= now <= acknowledged + ttl + 8,
+                        "unexpected or mistimed soak expiry")
+                return status
+            soak_active_status(status, *message, now)
+            if status["remaining_seconds"] > 7:
+                active, _ = observations(table)
+                require(active, "soak diversion disappeared before expiry")
+            time.sleep(1)
+
+    guard()
+    initial = bridge_request(c, ca, token)
+    require(initial.get("desired_state") == "idle" and initial.get("remaining_seconds") == 0,
+            "temporary bridge not initially idle")
+    idle = native("SOAK BASELINE", initial)
+    counts = {"CLEAR": 0, "REPLACE": 0, "EXPIRE": 0}
+    for index, mode in enumerate(SOAK_SEQUENCE, 1):
+        require(time.monotonic() - started < SOAK_ABORT_SECONDS - 200,
+                "insufficient finite runtime for another soak cycle")
+        say(f"=== SOAK CYCLE {index}/{len(SOAK_SEQUENCE)}: {mode} ===")
+        ttl = SOAK_EXPIRY_TTL if mode == "EXPIRE" else SOAK_CLEAR_TTL
+        msg = send(idle, f"SOAK {index:02d} {mode}", ttl)
+        if mode == "EXPIRE":
+            expected = wait_expiry(msg)
+            say("Original message expired at expected deadline: PASS")
+        else:
+            status = active_after_hold(msg)
+            if mode == "REPLACE":
+                msg = send(status, f"SOAK {index:02d} UPDATED", SOAK_CLEAR_TTL)
+                status = active_after_hold(msg)
+                say("Fresh replacement revision served and held: PASS")
+            scope_guard()
+            status = bridge_request(c, ca, token)
+            soak_active_status(status, *msg, time.monotonic())
+            expected = mutate(c, ca, token, status, "DELETE")
+        idle = native(f"SOAK CYCLE {index} IDLE", expected)
+        counts[mode] += 1
+        say(f"Soak cycle {index}: PASS; elapsed {time.monotonic() - started:.0f}s")
+    while time.monotonic() - started < SOAK_MIN_SECONDS:
+        guard()
+        idle = native("SOAK EXTENDED IDLE", idle)
+    guard()
+    soak_scope_health(unit, final=True)
+    require(idle["epoch"] == initial["epoch"]
+            and idle["revision"] == initial["revision"] + 2 * len(SOAK_SEQUENCE) + counts["REPLACE"],
+            "unexpected final soak revision")
+    say(f"Completed clear/replacement/expiry cycles: {counts['CLEAR']}/{counts['REPLACE']}/{counts['EXPIRE']}")
+    say(f"Final same-process observation duration: {time.monotonic() - started:.1f}s")
+    say("EXTENDED RELIABILITY SOAK: PASS")
+
+
+
+def post_cleanup_recovery(target, *, strict=False):
     say(f"=== READ-ONLY OBSERVATION AFTER VERIFIED CLEANUP ({POST_CLEANUP_SECONDS}s) ===")
     require(not any(t.startswith("flightwall_lab_") for t in tables()),
             "unexpected routing table after cleanup")
     begin = time.time()
     captures = capture_window(recovery_filters(DEVICE), POST_CLEANUP_SECONDS)
-    evidence = recovery_phase(captures, DEVICE, target, begin, time.time(), "POST-CLEANUP")
+    end = time.time()
+    evidence = recovery_phase(captures, DEVICE, target, begin, end, "POST-CLEANUP")
     bounded = all(len(packets) < 500 for packets in captures.values())
-    say("POST-CLEANUP API EXCHANGE: " +
-        ("PASS" if bounded and evidence["posts"] and evidence["response_data"] else "INCONCLUSIVE"))
-    say("POST-CLEANUP HTTP SUCCESS: " +
-        ("PASS" if bounded and evidence["http_2xx"] else "INCONCLUSIVE"))
+    routing = bounded and evidence["posts"] > 0 and evidence["response_data"] > 0
+    success = bounded and evidence["http_2xx"] > 0
+    if strict:
+        window = {k: [p for p in v if begin <= p[0] < end] for k, v in captures.items()}
+        outside = {p[3] for p in window["posts"] if p[1] == DEVICE and p[4] == 80} - set(target_tuple(target))
+        flows = distinct_success_flows(window, DEVICE, target)
+        say(f"Post-cleanup distinct matched HTTP 2xx connection tuples: {flows}")
+        routing = routing and not outside
+        success = (routing and success and flows >= 2
+                   and not evidence["http_4xx"] and not evidence["http_5xx"])
+        require(not any(t.startswith("flightwall_lab_") for t in tables()),
+                "unexpected routing table during post-cleanup observation")
+        check_resolved_scope(target)
+    say("POST-CLEANUP API EXCHANGE: " + ("PASS" if routing else "INCONCLUSIVE"))
+    say("POST-CLEANUP HTTP SUCCESS: " + ("PASS" if success else "INCONCLUSIVE"))
     say("No network changes during post-cleanup observation.")
+    if strict:
+        require(routing and success, "strict soak post-cleanup exchange or HTTP success not established")
 
 
 PASSIVE_SECONDS = 55
@@ -1389,6 +1588,7 @@ def main():
     modes.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
     modes.add_argument("--multi-test", action="store_true", help="verified hostname multi-address clear/expiry test")
     modes.add_argument("--controller-crash-test", action="store_true", help="bounded crash of only the temporary lab routing controller")
+    modes.add_argument("--soak-test", action="store_true", help="finite extended repeated message, replacement, expiry and idle acceptance")
     modes.add_argument("--control-outage-test", action="store_true", help="bounded temporary local control endpoint timeout and auto-recovery")
     modes.add_argument("--ha-restart-test", action="store_true", help="observe disposable HA actions and restart without changing HA on this host")
     modes.add_argument("--bridge-crash-test", action="store_true", help="bounded crash of only the temporary lab bridge")
@@ -1396,7 +1596,7 @@ def main():
     modes.add_argument("--recovery-test", action="store_true", help="single message and continuous recovery observation")
     modes.add_argument("--passive-only", action="store_true", help="read-only poll cadence and connection investigation")
     a = ap.parse_args()
-    hostname_mode = a.hostname_test or a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test or a.control_outage_test
+    hostname_mode = a.hostname_test or a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test or a.control_outage_test or a.soak_test
     a.multi_test = a.multi_test or hostname_mode
     require(socket.gethostname().split(".")[0].lower() == a.host.lower(), "wrong gateway host")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", a.existing_container)
@@ -1502,8 +1702,11 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="flightwall-on-demand.", dir="/run"))
     unit = "flightwall-on-demand-" + ident
     scope = {"id": ident, "observe": a.automatic or a.recovery_test or a.multi_test}
+    if a.soak_test:
+        scope["soak"] = True
     if hostname_mode:
         scope["observer_targets"] = list(target_tuple(target))
+    duration = route_duration(scope)
     owner_write(root / "scope.json", json.dumps(scope))
     script = root / "runner.py"
     shutil.copyfile(__file__, script)
@@ -1529,10 +1732,10 @@ def main():
         say("=== ARM INDEPENDENT ROLLBACK ===")
         # Independent rollback remains armed in every mode. The normal stop
         # hook is deliberately absent only in the controller-crash experiment.
-        cmd("systemd-run", "--unit", unit + "-rollback", "--on-active=390s",
+        cmd("systemd-run", "--unit", unit + "-rollback", f"--on-active={duration + 90}s",
             "/usr/bin/python3", "-I", str(script), "rollback", str(root))
         armed = True
-        if a.controller_crash_test or a.ha_restart_test or a.control_outage_test:
+        if a.controller_crash_test or a.ha_restart_test or a.control_outage_test or a.soak_test:
             rollback_timer_guard(unit)
         cmd("docker", "run", "-d", "--name", unit, "--network", "host",
             "--user", f"{st.st_uid}:{st.st_gid}", "--cap-drop=ALL",
@@ -1542,7 +1745,7 @@ def main():
             "--mount", f"type=bind,source={MOUNT},target=/lab,readonly",
             "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONPATH=/app",
             "--entrypoint", "python", image, "-m", "flightwall_bridge",
-            "--config", "/lab/" + p.name, "--duration", "360")
+            "--config", "/lab/" + p.name, "--duration", str(duration + 60))
         for attempt in range(20):
             try:
                 verify_status(c, root / "ca.pem", token)
@@ -1555,7 +1758,7 @@ def main():
         stop_properties = (["--property", "Restart=no", "--property", "KillMode=control-group"]
                            if a.controller_crash_test else
                            ["--property", f"ExecStopPost=/usr/bin/python3 -I {script} cleanup {root}"])
-        cmd("systemd-run", "--unit", unit, "--property", "RuntimeMaxSec=310s",
+        cmd("systemd-run", "--unit", unit, "--property", f"RuntimeMaxSec={duration + 10}s",
             "--property", "TimeoutStopSec=10s", *stop_properties,
             "/usr/bin/python3", "-I", str(script), "route", str(root))
         for _ in range(10):
@@ -1573,6 +1776,9 @@ def main():
         if a.controller_crash_test:
             diagnostic_started = True
             controller_crash_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
+        elif a.soak_test:
+            diagnostic_started = True
+            soak_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
         elif a.control_outage_test:
             diagnostic_started = True
             control_outage_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
@@ -1630,7 +1836,7 @@ def main():
                 say(f"Controller successful hostname lookups: {lookups}")
                 say(f"Controller lookups during active diversion: {active_lookups}")
                 say("Initial hostname scope stable: " + ("NO" if unstable else "YES"))
-                if not (a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test or a.control_outage_test):
+                if not (a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test or a.control_outage_test or a.soak_test):
                     say("Runtime hostname refresh evidence: " +
                         ("PASS" if lookups >= 2 and active_lookups >= 1 and not unstable
                          else "INCONCLUSIVE"))
@@ -1641,11 +1847,13 @@ def main():
         error = sys.exc_info()[1]
         if diagnostic_started and (error is None or isinstance(error, PreflightError)):
             try:
-                post_cleanup_recovery(target)
+                post_cleanup_recovery(target, strict=a.soak_test and error is None)
             except (PreflightError, OSError, ValueError, subprocess.SubprocessError):
                 if error is None:
                     raise
                 say("Post-cleanup observation unavailable; verified cleanup remains in effect.")
+    if a.soak_test:
+        say("SOAK ACCEPTANCE INCLUDING VERIFIED CLEANUP: PASS")
 
 if __name__ == "__main__":
     try:
