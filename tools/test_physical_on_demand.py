@@ -82,15 +82,17 @@ class LauncherTests(unittest.TestCase):
     def test_main_order_and_start_failure_cleanup(self):
         from contextlib import ExitStack
         from types import SimpleNamespace
-        for failed, automatic, recovery, multi, hostname, crash, controller, ha_restart in (
-            (False,False,False,False,False,False,False,False),(True,False,False,False,False,False,False,False),
-            (False,True,False,False,False,False,False,False),(True,True,False,False,False,False,False,False),
-            (False,False,True,False,False,False,False,False),(True,False,True,False,False,False,False,False),
-            (False,False,False,True,False,False,False,False),(True,False,False,True,False,False,False,False),
-            (False,False,False,False,True,False,False,False),(True,False,False,False,True,False,False,False),
-            (False,False,False,False,False,True,False,False),(True,False,False,False,False,True,False,False),
-            (False,False,False,False,False,False,True,False),(True,False,False,False,False,False,True,False),
-            (False,False,False,False,False,False,False,True),(True,False,False,False,False,False,False,True),
+        for failed, automatic, recovery, multi, hostname, crash, controller, ha_restart, outage in (
+            (False,False,False,False,False,False,False,False,False),(True,False,False,False,False,False,False,False,False),
+            (False,True,False,False,False,False,False,False,False),(True,True,False,False,False,False,False,False,False),
+            (False,False,True,False,False,False,False,False,False),(True,False,True,False,False,False,False,False,False),
+            (False,False,False,True,False,False,False,False,False),(True,False,False,True,False,False,False,False,False),
+            (False,False,False,False,True,False,False,False,False),(True,False,False,False,True,False,False,False,False),
+            (False,False,False,False,False,True,False,False,False),(True,False,False,False,False,True,False,False,False),
+            (False,False,False,False,False,False,True,False,False),(True,False,False,False,False,False,True,False,False),
+            (False,False,False,False,False,False,False,True,False),(True,False,False,False,False,False,False,True,False),
+            (False,False,False,False,False,False,False,False,True),
+            (True,False,False,False,False,False,False,False,True),
         ):
             with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi, hostname=hostname, crash=crash, controller=controller, ha_restart=ha_restart), tempfile.TemporaryDirectory() as d:
                 base = Path(d)
@@ -140,7 +142,7 @@ class LauncherTests(unittest.TestCase):
                     elif a[:3] == ("systemd-run", "--unit", unit):
                         route_cfg = json.loads((root / "route.json").read_text())
                         scope_cfg = json.loads((root / "scope.json").read_text())
-                        if hostname or crash or controller or ha_restart:
+                        if hostname or crash or controller or ha_restart or outage:
                             self.assertEqual(route_cfg["api_hostname"], lab.API_HOST)
                             self.assertNotIn("destinations", route_cfg)
                             self.assertEqual(scope_cfg["observer_targets"], ["1.1.1.1", "8.8.8.8"])
@@ -177,6 +179,9 @@ class LauncherTests(unittest.TestCase):
                     argv.append("--controller-crash-test")
                 if ha_restart:
                     argv.append("--ha-restart-test")
+                if outage:
+                    argv.append("--control-outage-test")
+                outage_check = unittest.mock.MagicMock()
                 ha_restart_check = unittest.mock.MagicMock()
                 rehearsal = unittest.mock.Mock(side_effect=lambda _: events.append(("rehearse",)))
                 controller_test = unittest.mock.MagicMock()
@@ -199,6 +204,8 @@ class LauncherTests(unittest.TestCase):
                         (lab, "automatic_test", auto), (lab, "recovery_test", recover),
                         (lab, "bridge_crash_test", crash_test), (lab, "controller_crash_test", controller_test),
                         (lab, "ha_restart_test", ha_restart_check),
+                        (lab, "control_outage_test", outage_check),
+                        (lab, "verify_local_control_route", lambda *a: None),
                         (lab, "rehearse_controller_crash", rehearsal),
                         (lab, "post_cleanup_recovery", post_cleanup), (lab, "observations", lambda *a: (False,{})),
                         (lab.time, "sleep", lambda *a: None), (lab.secrets, "token_hex", lambda _: ident),
@@ -220,19 +227,20 @@ class LauncherTests(unittest.TestCase):
                 route = next(i for i, a in enumerate(events) if a[:3] == ("systemd-run", "--unit", unit))
                 self.assertLess(arm, bridge)
                 self.assertLess(bridge, route)
-                if automatic or recovery or multi or hostname or crash or controller or ha_restart:
+                if automatic or recovery or multi or hostname or crash or controller or ha_restart or outage:
                     self.assertLess(events.index((lab.NFT,"-c","-f","-")),arm)
                 self.assertEqual(auto.call_count, int((automatic or multi or hostname) and not failed))
                 self.assertEqual(recover.call_count, int(recovery and not failed))
                 self.assertEqual(crash_test.call_count, int(crash and not failed))
                 self.assertEqual(controller_test.call_count, int(controller and not failed))
                 self.assertEqual(ha_restart_check.call_count, int(ha_restart and not failed))
+                self.assertEqual(outage_check.call_count, int(outage and not failed))
                 if controller:
                     self.assertLess(events.index(("rehearse",)), arm)
-                if controller or ha_restart:
+                if controller or ha_restart or outage:
                     self.assertLess(events.index(("systemctl", "is-active", unit+"-rollback.timer")), bridge)
                 self.assertEqual(rehearsal.call_count, int(controller))
-                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname or crash or controller or ha_restart) and not failed))
+                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname or crash or controller or ha_restart or outage) and not failed))
                 self.assertIn(("systemctl", "stop", unit+"-rollback.timer"), events)
 
     @staticmethod
@@ -424,6 +432,139 @@ class LauncherTests(unittest.TestCase):
                         lab.ha_restart_test({}, None, "token", "table", ("1.1.1.1",), "unit")
                 mutate.assert_not_called()
                 self.assertTrue(all(len(call.args) == 3 for call in status.call_args_list))
+
+    def test_control_outage_batch_exact_endpoint_and_kernel_timeout(self):
+        table = "flightwall_lab_0123456789abcdef"
+        batch = lab.control_outage_batch(table, "192.168.0.10", 18081)
+        self.assertIn('type inet_service; flags timeout;', batch)
+        self.assertIn('hook output priority 0; policy accept;', batch)
+        self.assertIn('oifname "lo" ip daddr 192.168.0.10 tcp dport @fault_ports counter name fault_drops drop', batch)
+        self.assertIn('18081 timeout 75s', batch)
+        for args in (("other", "192.168.0.10", 18081, 75),
+                     (table, "8.8.8.8", 18081, 75),
+                     (table, "192.168.0.10", 22, 75),
+                     (table, "192.168.0.10", 18081, 76)):
+            with self.subTest(args=args), self.assertRaises(lab.PreflightError):
+                lab.control_outage_batch(*args)
+
+    def test_control_fault_evidence_requires_counter_and_timeout(self):
+        for enabled, drops, raises in ((True, 3, True), (False, 3, True),
+                                         (True, 2, True), (True, 3, False)):
+            with self.subTest(enabled=enabled, drops=drops, raises=raises), patch.object(
+                    lab, "control_outage_state", side_effect=[(True, 2), (enabled, drops)]), patch.object(
+                    lab, "bridge_request", side_effect=TimeoutError if raises else None):
+                if enabled and drops > 2 and raises:
+                    lab.require_control_timeout({}, None, "token", "table")
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.require_control_timeout({}, None, "token", "table")
+
+    def test_control_outage_state_and_local_route_validation(self):
+        table = "flightwall_lab_0123456789abcdef"
+        data = {"nftables": [{"set":{"name":"fault_ports","elem":[18081]}},
+                             {"counter":{"name":"fault_drops","packets":4}}]}
+        with patch.object(lab, "cmd", return_value=subprocess.CompletedProcess([], 0, json.dumps(data), "")):
+            self.assertEqual(lab.control_outage_state(table), (True, 4))
+        data["nftables"][0]["set"].pop("elem")
+        with patch.object(lab, "cmd", return_value=subprocess.CompletedProcess([], 0, json.dumps(data), "")):
+            self.assertEqual(lab.control_outage_state(table), (False, 4))
+        for route in ({"type":"local","dev":"lo","dst":"192.168.0.10"},
+                      {"type":"unicast","dev":"eth0","dst":"192.168.0.10"},
+                      {"type":"local","dev":"lo","dst":"192.168.0.11"}):
+            with patch.object(lab, "cmd", return_value=subprocess.CompletedProcess([], 0, json.dumps([route]), "")):
+                if route["type"] == "local" and route["dst"].endswith(".10"):
+                    lab.verify_local_control_route("192.168.0.10")
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.verify_local_control_route("192.168.0.10")
+
+    def test_control_outage_recovery_requires_original_message_and_fresh_delivery(self):
+        from contextlib import ExitStack
+        table = "flightwall_lab_0123456789abcdef"
+        unit = "flightwall-on-demand-0123456789abcdef"
+        idle = {"epoch":"e","revision":0,"desired_state":"idle"}
+        message = {"epoch":"e","revision":1,"desired_state":"message",
+                   "last_served_revision":1,"remaining_seconds":210}
+        cleared = {**idle,"revision":2}
+        zero = dict(native_to_api=0,native_from_api=0,local_input=0)
+        served = {**zero,"local_input":6}
+        recovered = {**served,"native_to_api":24,"native_from_api":20}
+        renewed = {**recovered,"local_input":12}
+        for case in ("pass","bad_scope","bad_baseline","no_native","fault_early","fault_stuck",
+                     "controller_changed","bridge_changed","reset_deadline","changed_revision",
+                     "stale_delivery","no_redirect","bad_clear"):
+            with self.subTest(case=case), ExitStack() as stack:
+                clock = [0]
+                calls = [0]
+                def sleep(n):
+                    clock[0] += n
+                def request(*args):
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        return idle
+                    if calls[0] == 2:
+                        return message
+                    status = {**message, "remaining_seconds":210-clock[0],
+                              "contact_age_seconds":1 if clock[0] >= 77 else 100}
+                    if case == "reset_deadline":
+                        status["remaining_seconds"] = 210
+                    if case == "changed_revision":
+                        status["revision"] = 2
+                    if case == "stale_delivery":
+                        status["contact_age_seconds"] = 150
+                    return status
+                def capture(*args):
+                    clock[0] += 35
+                    return {"posts":[]}
+                def outage_state(*args):
+                    return (case == "fault_stuck" or (clock[0] < 75 and case != "fault_early"), 10)
+                obs_count = [0]
+                def obs(*args):
+                    obs_count[0] += 1
+                    if obs_count[0] == 1:
+                        return False,zero
+                    if obs_count[0] == 2:
+                        return True,served
+                    if obs_count[0] == 3:
+                        return False,served
+                    if obs_count[0] == 4:
+                        return False,recovered
+                    return True, recovered if case == "no_redirect" else renewed
+                mock = unittest.mock.Mock
+                command = mock()
+                mutation = mock(side_effect=[message,cleared])
+                for attr, value in {
+                    "bridge_request":mock(side_effect=request),
+                    "observe_native":mock(side_effect=[(True,case != "bad_baseline"), (True,case != "bad_clear")]),
+                    "idle_status":mock(return_value=idle), "check_resolved_scope":mock(),
+                    "rollback_timer_guard":mock(), "verify_local_control_route":mock(),
+                    "controller_pid":mock(side_effect=lambda *_:"124" if case=="controller_changed" and clock[0]>0 else "123"),
+                    "bridge_process_state":mock(side_effect=lambda *_:("b"*64 if case=="bridge_changed" and clock[0]>0 else "a"*64,"true","0","0")),
+                    "wait_served":mock(), "observations":mock(side_effect=obs),
+                    "require_control_timeout":mock(), "control_outage_state":mock(side_effect=outage_state),
+                    "mutate":mutation,"cmd":command,"capture_window":mock(side_effect=capture),
+                    "recovery_phase":mock(return_value={"posts":3,"response_data":3,"http_2xx":int(case!="no_native")}),
+                    "say":mock(),"CONTROL":"192.168.0.10"
+                }.items():
+                    stack.enter_context(patch.object(lab,attr,value))
+                stack.enter_context(patch.object(lab.time,"monotonic",side_effect=lambda:clock[0]))
+                stack.enter_context(patch.object(lab.time,"sleep",side_effect=sleep))
+                args = ({"control_port":18081},None,"token",table,("1.1.1.1",),lab.OLD if case=="bad_scope" else unit)
+                if case == "pass":
+                    lab.control_outage_test(*args)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.control_outage_test(*args)
+                if case in ("bad_scope","bad_baseline"):
+                    command.assert_not_called()
+                    mutation.assert_not_called()
+                else:
+                    command.assert_called_once()
+                    self.assertIn("timeout 75s",command.call_args.kwargs["data"])
+                    self.assertEqual(mutation.call_count,2 if case in ("pass","bad_clear") else 1)
+                    self.assertEqual(mutation.call_args_list[0].args[4],"PUT")
+                    if case in ("pass","bad_clear"):
+                        self.assertEqual(mutation.call_args_list[1].args[4],"DELETE")
 
     def test_controller_crash_proves_kernel_expiry_before_cleanup(self):
         from contextlib import ExitStack
