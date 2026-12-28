@@ -2,9 +2,11 @@
 
 This increment implements the long-running service entry points and builds the
 companion's two containers. It is **not yet a supported installer or release**.
-Do not run this Compose project on a real gateway until the enrollment,
-certificate, scoped rollback and on-device acceptance gates are completed.
-The earlier bounded test scripts remain finite by default.
+Only use the explicitly authorized bounded standard trial described below
+for physical acceptance after reviewed candidate publication and staging.
+Never start the raw Compose project directly on a real gateway; permanent
+activation and on-device acceptance are still gated. The earlier bounded
+test scripts remain finite by default.
 
 ## Runtime boundaries
 

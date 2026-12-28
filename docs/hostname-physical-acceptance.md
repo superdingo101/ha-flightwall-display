@@ -328,3 +328,27 @@ transition and sampled traffic reliability test, not continuous traffic or
 visual verification, a multi-day soak, a physical reboot test, or a proof
 of production readiness. The owner should not run other HA display actions
 during the experiment.
+
+## Extended repeated-cycle reliability soak result
+
+Owner-reported Backup acceptance, December 28, 2026, at exact reviewed
+`dbb548f01221bc653d2741f41a0f2bf094be95f7` ([original evidence in PR #14](https://github.com/superdingo101/ha-flightwall-display/pull/14#issuecomment-8156107262)):
+
+- All 58 launcher tests and nine cycles passed (three clear, three
+  replacement-then-clear, three expiry), with twelve device-side deliveries
+  in 3.1–10.3 seconds and 997.4 seconds of same-process observation.
+- Baseline and all nine recovery windows had 5–6 distinct matched HTTP
+  2xx connection tuples, positive native forwarding in both directions,
+  unchanged local delivery, no redirected INPUT packets, no observed
+  out-of-scope flight POSTs and no matched 4xx/5xx markers.
+- All three replacement and original-expiry checks passed; 100 successful
+  hostname lookups (37 while diversion was active), with stable initial
+  two-address scope.
+- Verified cleanup preserved the original bridge and HA enrollment. The
+  following 55.1-second window recorded five POSTs and five distinct
+  matched 2xx tuples and no other flight destinations. Final soak
+  acceptance including verified cleanup: PASS.
+
+This is finite, sampled network evidence, not a new visual check, a
+multi-day soak, a reboot test, or proof of production readiness. The
+standard Compose lifecycle still needs its own physical acceptance.

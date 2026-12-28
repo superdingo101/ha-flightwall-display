@@ -1,5 +1,6 @@
 # FlightWall Display — implementation and release roadmap
 
+> **Development checkpoint:** See [development status and acceptance evidence](development-status.md) for the consolidated laboratory implementation, passed bounded physical experiments and pending standard Compose lifecycle gates. The roadmap below retains the original planned milestone status and product targets; it does not claim that any additional milestone has been formally closed.
 **Status:** M0 complete; M1 in progress. This document is the canonical technical plan. Track milestone completion in [pinned issue #2](https://github.com/superdingo101/ha-flightwall-display/issues/2). [Issue #1](https://github.com/superdingo101/ha-flightwall-display/issues/1) is the first hardware characterization work item.
 
 ## 1. Product vision and boundaries
