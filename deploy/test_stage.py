@@ -1,4 +1,6 @@
 """Staging regressions; only synthetic enrollment and local OpenSSL operations."""
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -97,6 +99,91 @@ class StageTests(unittest.TestCase):
         (source / 'credential').symlink_to('other')
         with self.assertRaises(OSError):
             stage.migrated_enrollment(source, self.network)
+
+    def test_cli_rejects_nested_mount_even_when_ancestors_are_safe(self):
+        # Reproduce the reported bug: staging into a new child of a
+        # trustworthy old root would pass every previous destination check.
+        # In ordinary CI, /tmp is writable, so emulate safe ancestor metadata
+        # while keeping real path resolution, directory creation and contents.
+        source, _ = self.create_old()
+        destination = source / 'companion'
+        before = {p.name: p.read_bytes() for p in source.iterdir()}
+        actual_lstat = Path.lstat
+
+        def safe_ancestor_info(path):
+            st = actual_lstat(path)
+            if path in destination.parents:
+                values = list(st)
+                values[0] &= ~0o022
+                values[4] = 0  # st_uid
+                return os.stat_result(values)
+            return st
+
+        args = [
+            '--root', str(destination), '--version', 'v0.1.0-rc.1',
+            '--interface', self.network['interface'], '--device', self.network['device'],
+            '--listener', self.network['listener'], '--control', self.network['control'],
+            '--migrate-from', str(source), '--existing-container', 'original-lab',
+        ]
+        with (patch.object(Path, 'lstat', safe_ancestor_info),
+              patch.object(stage.shutil, 'disk_usage', return_value=type('Usage', (), {'free': 1024**3})()),
+              patch.object(stage.os, 'geteuid', return_value=0),
+              patch.object(stage.os, 'umask'),
+              patch.object(stage, 'preflight') as preflight,
+              patch.object(stage, 'stage') as create,
+              redirect_stderr(io.StringIO())):
+            self.assertEqual(stage.main(args), 1)
+            preflight.assert_not_called()
+            create.assert_not_called()
+        self.assertEqual({p.name: p.read_bytes() for p in source.iterdir()}, before)
+
+    def test_migration_rejects_overlapping_root_before_any_staging(self):
+        source, _ = self.create_old()
+        nested = source / 'nested'
+        nested.mkdir(mode=0o700)
+        (nested / 'keep').write_text('original nested file')
+
+        def snapshot():
+            return {
+                str(p.relative_to(source)): (
+                    stat.S_IMODE(p.stat().st_mode),
+                    p.read_bytes() if p.is_file() else None,
+                ) for p in source.rglob('*')
+            }
+
+        before = snapshot()
+        for destination in (source, source / 'companion', nested / 'companion', source.parent):
+            with self.subTest(destination=destination):
+                # Check the specific separation error, even if an ordinary
+                # non-root test would also fail the ancestor ownership check.
+                with self.assertRaisesRegex(ValueError, 'separate from the original'):
+                    stage.safe_root(destination, migration_source=source)
+                args = [
+                    '--root', str(destination), '--version', 'v0.1.0-rc.1',
+                    '--interface', self.network['interface'], '--device', self.network['device'],
+                    '--listener', self.network['listener'], '--control', self.network['control'],
+                    '--migrate-from', str(source), '--existing-container', 'original-lab',
+                ]
+                with (patch.object(stage.os, 'geteuid', return_value=0),
+                      patch.object(stage.os, 'umask'),
+                      patch.object(stage, 'preflight') as preflight,
+                      patch.object(stage, 'stage') as create,
+                      redirect_stderr(io.StringIO())):
+                    self.assertEqual(stage.main(args), 1)
+                    preflight.assert_not_called()
+                    create.assert_not_called()
+                self.assertEqual(snapshot(), before)
+
+    def test_migration_path_separation_uses_components_and_rejects_aliases(self):
+        source, _ = self.create_old()
+        # A sibling with the same string prefix is not inside the old mount.
+        stage.require_separate_migration_root(self.base / 'original-companion', source)
+        alias = self.base / 'alias'
+        alias.symlink_to(source, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'invalid migration directory'):
+            stage.require_separate_migration_root(self.base / 'new', alias)
+        with self.assertRaisesRegex(ValueError, 'safe absolute destination'):
+            stage.safe_root(alias / 'companion', migration_source=source)
 
     def test_refuses_overwrite_and_removes_only_new_partial_stage(self):
         root = self.base / 'existing'
