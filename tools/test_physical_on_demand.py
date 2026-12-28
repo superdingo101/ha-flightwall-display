@@ -82,17 +82,19 @@ class LauncherTests(unittest.TestCase):
     def test_main_order_and_start_failure_cleanup(self):
         from contextlib import ExitStack
         from types import SimpleNamespace
-        for failed, automatic, recovery, multi, hostname, crash, controller, ha_restart, outage in (
-            (False,False,False,False,False,False,False,False,False),(True,False,False,False,False,False,False,False,False),
-            (False,True,False,False,False,False,False,False,False),(True,True,False,False,False,False,False,False,False),
-            (False,False,True,False,False,False,False,False,False),(True,False,True,False,False,False,False,False,False),
-            (False,False,False,True,False,False,False,False,False),(True,False,False,True,False,False,False,False,False),
-            (False,False,False,False,True,False,False,False,False),(True,False,False,False,True,False,False,False,False),
-            (False,False,False,False,False,True,False,False,False),(True,False,False,False,False,True,False,False,False),
-            (False,False,False,False,False,False,True,False,False),(True,False,False,False,False,False,True,False,False),
-            (False,False,False,False,False,False,False,True,False),(True,False,False,False,False,False,False,True,False),
-            (False,False,False,False,False,False,False,False,True),
-            (True,False,False,False,False,False,False,False,True),
+        for failed, automatic, recovery, multi, hostname, crash, controller, ha_restart, outage, soak in (
+            (False,False,False,False,False,False,False,False,False,False),(True,False,False,False,False,False,False,False,False,False),
+            (False,True,False,False,False,False,False,False,False,False),(True,True,False,False,False,False,False,False,False,False),
+            (False,False,True,False,False,False,False,False,False,False),(True,False,True,False,False,False,False,False,False,False),
+            (False,False,False,True,False,False,False,False,False,False),(True,False,False,True,False,False,False,False,False,False),
+            (False,False,False,False,True,False,False,False,False,False),(True,False,False,False,True,False,False,False,False,False),
+            (False,False,False,False,False,True,False,False,False,False),(True,False,False,False,False,True,False,False,False,False),
+            (False,False,False,False,False,False,True,False,False,False),(True,False,False,False,False,False,True,False,False,False),
+            (False,False,False,False,False,False,False,True,False,False),(True,False,False,False,False,False,False,True,False,False),
+            (False,False,False,False,False,False,False,False,True,False),
+            (True,False,False,False,False,False,False,False,True,False),
+            (False,False,False,False,False,False,False,False,False,True),
+            (True,False,False,False,False,False,False,False,False,True),
         ):
             with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi, hostname=hostname, crash=crash, controller=controller, ha_restart=ha_restart), tempfile.TemporaryDirectory() as d:
                 base = Path(d)
@@ -142,7 +144,7 @@ class LauncherTests(unittest.TestCase):
                     elif a[:3] == ("systemd-run", "--unit", unit):
                         route_cfg = json.loads((root / "route.json").read_text())
                         scope_cfg = json.loads((root / "scope.json").read_text())
-                        if hostname or crash or controller or ha_restart or outage:
+                        if hostname or crash or controller or ha_restart or outage or soak:
                             self.assertEqual(route_cfg["api_hostname"], lab.API_HOST)
                             self.assertNotIn("destinations", route_cfg)
                             self.assertEqual(scope_cfg["observer_targets"], ["1.1.1.1", "8.8.8.8"])
@@ -151,6 +153,8 @@ class LauncherTests(unittest.TestCase):
                             self.assertIn("destinations", route_cfg)
                             self.assertNotIn("observer_targets", scope_cfg)
                         self.assertEqual(any(x.startswith("ExecStopPost=") for x in a), not controller)
+                        self.assertEqual(scope_cfg.get("soak",False), soak)
+                        self.assertIn(f"RuntimeMaxSec={1510 if soak else 310}s", a)
                         if controller:
                             self.assertIn("Restart=no", a)
                             self.assertIn("KillMode=control-group", a)
@@ -181,6 +185,9 @@ class LauncherTests(unittest.TestCase):
                     argv.append("--ha-restart-test")
                 if outage:
                     argv.append("--control-outage-test")
+                if soak:
+                    argv.append("--soak-test")
+                soak_check = unittest.mock.MagicMock()
                 outage_check = unittest.mock.MagicMock()
                 ha_restart_check = unittest.mock.MagicMock()
                 rehearsal = unittest.mock.Mock(side_effect=lambda _: events.append(("rehearse",)))
@@ -188,7 +195,8 @@ class LauncherTests(unittest.TestCase):
                 crash_test = unittest.mock.MagicMock()
                 auto = unittest.mock.MagicMock()
                 recover = unittest.mock.MagicMock()
-                def post_cleanup(*args):
+                def post_cleanup(*args, strict=False):
+                    self.assertEqual(strict, soak)
                     self.assertEqual(table_set, set())
                     self.assertEqual(containers, {original})
                     self.assertFalse(root.exists())
@@ -205,6 +213,7 @@ class LauncherTests(unittest.TestCase):
                         (lab, "bridge_crash_test", crash_test), (lab, "controller_crash_test", controller_test),
                         (lab, "ha_restart_test", ha_restart_check),
                         (lab, "control_outage_test", outage_check),
+                        (lab, "soak_test", soak_check),
                         (lab, "verify_local_control_route", lambda *a: None),
                         (lab, "rehearse_controller_crash", rehearsal),
                         (lab, "post_cleanup_recovery", post_cleanup), (lab, "observations", lambda *a: (False,{})),
@@ -227,7 +236,7 @@ class LauncherTests(unittest.TestCase):
                 route = next(i for i, a in enumerate(events) if a[:3] == ("systemd-run", "--unit", unit))
                 self.assertLess(arm, bridge)
                 self.assertLess(bridge, route)
-                if automatic or recovery or multi or hostname or crash or controller or ha_restart or outage:
+                if automatic or recovery or multi or hostname or crash or controller or ha_restart or outage or soak:
                     self.assertLess(events.index((lab.NFT,"-c","-f","-")),arm)
                 self.assertEqual(auto.call_count, int((automatic or multi or hostname) and not failed))
                 self.assertEqual(recover.call_count, int(recovery and not failed))
@@ -235,12 +244,15 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(controller_test.call_count, int(controller and not failed))
                 self.assertEqual(ha_restart_check.call_count, int(ha_restart and not failed))
                 self.assertEqual(outage_check.call_count, int(outage and not failed))
+                self.assertEqual(soak_check.call_count, int(soak and not failed))
+                self.assertIn(f"--on-active={1590 if soak else 390}s",events[arm])
+                self.assertEqual(events[bridge][-2:], ("--duration", "1560" if soak else "360"))
                 if controller:
                     self.assertLess(events.index(("rehearse",)), arm)
-                if controller or ha_restart or outage:
+                if controller or ha_restart or outage or soak:
                     self.assertLess(events.index(("systemctl", "is-active", unit+"-rollback.timer")), bridge)
                 self.assertEqual(rehearsal.call_count, int(controller))
-                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname or crash or controller or ha_restart or outage) and not failed))
+                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname or crash or controller or ha_restart or outage or soak) and not failed))
                 self.assertIn(("systemctl", "stop", unit+"-rollback.timer"), events)
 
     @staticmethod
@@ -432,6 +444,176 @@ class LauncherTests(unittest.TestCase):
                         lab.ha_restart_test({}, None, "token", "table", ("1.1.1.1",), "unit")
                 mutate.assert_not_called()
                 self.assertTrue(all(len(call.args) == 3 for call in status.call_args_list))
+
+    def test_soak_lifetime_only_explicit_scoped_mode(self):
+        self.assertEqual(lab.route_duration({}), 300)
+        self.assertEqual(lab.route_duration({"soak":False}), 300)
+        self.assertEqual(lab.route_duration({"soak":True,"observe":True,
+                                             "observer_targets":["1.1.1.1"]}),1500)
+        for scope in ({"soak":1},{"soak":"true"},{"soak":True},
+                      {"soak":True,"observe":False,"observer_targets":["1.1.1.1"]}):
+            with self.subTest(scope=scope), self.assertRaises(lab.PreflightError):
+                lab.route_duration(scope)
+
+    def test_distinct_soak_success_ignores_repeated_and_unmatched_markers(self):
+        d, a, b = "10.0.0.2", "1.1.1.1", "8.8.8.8"
+        posts = [(10,d,123,a,80), (11,d,456,b,80), (12,d,123,a,80)]
+        good = (11,a,80,d,123)
+        caps = {"posts":posts,"http_2xx":[good,good,(9,b,80,d,456),
+                                           (15,b,80,d,123),(15,a,80,d,999)]}
+        self.assertEqual(lab.distinct_success_flows(caps,d,(a,b)),1)
+        caps["http_2xx"].append((12,b,80,d,456))
+        self.assertEqual(lab.distinct_success_flows(caps,d,(a,b)),2)
+
+    def test_soak_native_requires_distinct_success_and_no_error_markers(self):
+        d, a = lab.DEVICE, "1.1.1.1"
+        start = {"last_served_revision":4}
+        before = {"native_to_api":0,"native_from_api":0,"local_input":0}
+        after = {"native_to_api":10,"native_from_api":10,"local_input":0}
+        for mode in ("pass","duplicate","error"):
+            caps = {k:[] for k in lab.passive_filters(d)}
+            caps["posts"] = [(10,d,123,a,80),(11,d,456,a,80)]
+            caps["response_data"] = [(11,a,80,d,123),(12,a,80,d,456)]
+            caps["http_2xx"] = [caps["response_data"][0],
+                                caps["response_data"][0 if mode=="duplicate" else 1]]
+            if mode=="error":
+                caps["http_5xx"] = [caps["response_data"][1]]
+            with self.subTest(mode=mode), patch.object(lab,"idle_status",return_value=start), patch.object(
+                    lab,"observations",side_effect=[(False,before),(False,after)]), patch.object(
+                    lab,"capture_window",return_value=caps), patch.object(lab.time,"sleep"), patch.object(lab,"say"):
+                self.assertEqual(lab.observe_native({},None,"token","table",(a,),"SOAK",start,
+                                                    seconds=55,min_success_flows=2),(True,mode=="pass"))
+
+    def test_soak_scope_health_requires_stable_active_refresh(self):
+        base = ["Controller API lookup: 2 public addresses; initial scope matches",
+                "Local message diversion active",
+                "Controller API lookup: 2 public addresses; initial scope matches"]
+        for lines, final, ok in ((base,True,True),(base[:1],False,True),(base[:1],True,False),
+                                (base+["API hostname scope unavailable; normal routing"],False,False),
+                                (base+["Controller API lookup: 1 public addresses; initial scope changed"],True,False),
+                                ([],False,False)):
+            with patch.object(lab,"cmd",return_value=subprocess.CompletedProcess([],0,"\n".join(lines),"")):
+                if ok:
+                    lab.soak_scope_health("unit",final=final)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.soak_scope_health("unit",final=final)
+
+    def test_soak_message_status_enforces_deadline_and_served_revision(self):
+        receipt={"epoch":"epoch","revision":1}
+        status={**receipt,"desired_state":"message","last_served_revision":1,"remaining_seconds":60}
+        lab.soak_active_status(status,receipt,100,101,75,115)
+        for change in ({"last_served_revision":0},{"remaining_seconds":75},{"remaining_seconds":0},
+                       {"remaining_seconds":float("nan")},{"remaining_seconds":True},{"epoch":"new"},
+                       {"revision":2},{"desired_state":"idle"}):
+            with self.subTest(change=change),self.assertRaises(lab.PreflightError):
+                lab.soak_active_status({**status,**change},receipt,100,101,75,115)
+
+    def test_soak_repeated_cycles_same_process_and_finite_failures(self):
+        from contextlib import ExitStack
+        unit = "flightwall-on-demand-0123456789abcdef"
+        table = "flightwall_lab_0123456789abcdef"
+        target = ("1.1.1.1",)
+        for mode in ("pass","pad_idle","bad_baseline","missing_redirect","stale_delivery",
+                     "reset_deadline","native_failure","early_expiry","late_expiry",
+                     "changed_controller","changed_bridge","scope_lost","unknown_write",
+                     "final_scope_lost","budget","wrong_scope"):
+            with self.subTest(mode=mode), ExitStack() as stack:
+                clock=[0]
+                state={"epoch":"e","revision":0,"desired_state":"idle",
+                       "remaining_seconds":0,"last_served_revision":None}
+                deadline=[None]
+                local=[0]
+                writes=[]
+                completed=[]
+                mock=unittest.mock.Mock
+                def sleep(n):
+                    clock[0]+=n
+                def get(*args):
+                    if deadline[0] is not None:
+                        early=20 if mode=="early_expiry" and state["revision"]==6 else 0
+                        late=15 if mode=="late_expiry" and state["revision"]==6 else 0
+                        if clock[0]>=deadline[0]-early+late:
+                            state["revision"]+=1
+                            state["desired_state"]="idle"
+                            state["remaining_seconds"]=0
+                            deadline[0]=None
+                        else:
+                            state["remaining_seconds"]=max(.01,deadline[0]-clock[0])
+                    day=dict(state)
+                    if mode=="reset_deadline" and state["desired_state"]=="message":
+                        day["remaining_seconds"]=75
+                    return day
+                def mutation(c,ca,token,previous,method,**kw):
+                    self.assertEqual(previous["epoch"],state["epoch"])
+                    self.assertEqual(previous["revision"],state["revision"])
+                    writes.append(method)
+                    if mode=="unknown_write":
+                        raise TimeoutError()
+                    state["revision"]+=1
+                    if method=="PUT":
+                        deadline[0]=clock[0]+kw["ttl_seconds"]
+                        state["desired_state"]="message"
+                        state["remaining_seconds"]=kw["ttl_seconds"]
+                    else:
+                        deadline[0]=None
+                        state["desired_state"]="idle"
+                        state["remaining_seconds"]=0
+                    return {"epoch":"e","revision":state["revision"]}
+                def delivered(*args):
+                    clock[0]+=4
+                    if mode!="missing_redirect":
+                        local[0]+=6
+                    if mode!="stale_delivery":
+                        state["last_served_revision"]=state["revision"]
+                def obs(*args):
+                    get()
+                    return state["desired_state"]=="message",dict(native_to_api=0,native_from_api=0,local_input=local[0])
+                def native(*args,**kw):
+                    self.assertEqual(kw,{"seconds":55,"min_success_flows":2})
+                    clock[0]+= 1 if mode=="pad_idle" else 62
+                    completed.append(args[5])
+                    if mode=="budget":
+                        clock[0]+=1300
+                    return (True,not(mode=="bad_baseline" or (mode=="native_failure" and len(completed)==2)))
+                def idle_status(*args):
+                    result=get()
+                    self.assertEqual(result["desired_state"],"idle")
+                    self.assertEqual(result["revision"],args[3]["revision"])
+                    return result
+                def scope(*args,**kw):
+                    if mode=="scope_lost" and len(completed)>1 or mode=="final_scope_lost" and kw.get("final"):
+                        raise lab.PreflightError("scope lost")
+                for attr,value in {
+                    "controller_pid":mock(side_effect=lambda *_:"124" if mode=="changed_controller" and writes else "123"),
+                    "bridge_process_state":mock(side_effect=lambda *_:("b"*64 if mode=="changed_bridge" and writes else "a"*64,"true","0","0")),
+                    "rollback_timer_guard":mock(),"check_resolved_scope":mock(),
+                    "soak_scope_health":mock(side_effect=scope),"bridge_request":mock(side_effect=get),
+                    "observe_native":mock(side_effect=native),"idle_status":mock(side_effect=idle_status),
+                    "observations":mock(side_effect=obs),"wait_served":mock(side_effect=delivered),
+                    "mutate":mock(side_effect=mutation),"say":mock(),
+                }.items():
+                    stack.enter_context(patch.object(lab,attr,value))
+                stack.enter_context(patch.object(lab.time,"monotonic",side_effect=lambda:clock[0]))
+                stack.enter_context(patch.object(lab.time,"sleep",side_effect=sleep))
+                args=({},None,"token",table,target,lab.OLD if mode=="wrong_scope" else unit)
+                if mode in ("pass","pad_idle"):
+                    # Avoid hundreds of padded-idle mock calls in the accelerated case.
+                    if mode=="pad_idle":
+                        stack.enter_context(patch.object(lab,"SOAK_MIN_SECONDS",350))
+                    lab.soak_test(*args)
+                    self.assertEqual(writes,["PUT","DELETE","PUT","PUT","DELETE","PUT"]*3)
+                    self.assertEqual(state["revision"],21)
+                    self.assertGreaterEqual(clock[0],lab.SOAK_MIN_SECONDS)
+                    self.assertGreaterEqual(len(completed),10)
+                else:
+                    with self.assertRaises(TimeoutError if mode=="unknown_write" else lab.PreflightError):
+                        lab.soak_test(*args)
+                    if mode in ("bad_baseline","wrong_scope","budget"):
+                        self.assertEqual(writes,[])
+                    if mode in ("unknown_write","missing_redirect","stale_delivery","reset_deadline",
+                                "changed_controller","changed_bridge"):
+                        self.assertEqual(writes,["PUT"])
 
     def test_control_outage_batch_exact_endpoint_and_kernel_timeout(self):
         table = "flightwall_lab_0123456789abcdef"
@@ -993,6 +1175,28 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(lab.PreflightError):
                 lab.post_cleanup_recovery("93.184.216.34")
             capture.assert_not_called()
+
+    def test_strict_soak_post_cleanup_requires_clean_correlated_flows(self):
+        d, a = lab.DEVICE, "1.1.1.1"
+        for mode in ("pass", "duplicate", "error", "outside", "new_table", "scope_change"):
+            caps = {k: [] for k in lab.recovery_filters(d)}
+            caps["posts"] = [(10,d,123,a,80),(11,d,456,a,80)]
+            caps["response_data"] = [(11,a,80,d,123),(12,a,80,d,456)]
+            caps["http_2xx"] = [caps["response_data"][0],
+                                caps["response_data"][0 if mode == "duplicate" else 1]]
+            if mode == "error":
+                caps["http_4xx"] = [caps["response_data"][1]]
+            if mode == "outside":
+                caps["posts"].append((13,d,789,"8.8.8.8",80))
+            scopes = [set(), {"flightwall_lab_other"} if mode == "new_table" else set()]
+            with self.subTest(mode=mode), patch.object(lab,"tables",side_effect=scopes), patch.object(
+                    lab,"capture_window",return_value=caps), patch.object(lab.time,"time",side_effect=[1,20]), patch.object(
+                    lab,"check_resolved_scope",side_effect=lab.PreflightError("changed") if mode=="scope_change" else None), patch.object(lab,"say"):
+                if mode == "pass":
+                    lab.post_cleanup_recovery((a,), strict=True)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.post_cleanup_recovery((a,), strict=True)
 
     def test_resolution_deduplicates_and_rejects_private_addresses(self):
         for output, expected in [
