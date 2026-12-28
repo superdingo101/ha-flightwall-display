@@ -666,6 +666,106 @@ def recovery_test(c, ca, token, table, target):
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+BRIDGE_CRASH_TTL = 180
+BRIDGE_CRASH_RECOVERY_SECONDS = 55
+
+
+def controller_pid(unit):
+    require(cmd("systemctl", "is-active", unit, check=False).returncode == 0,
+            "controller not active; crash recovery cannot be established")
+    pid = cmd("systemctl", "show", "-p", "MainPID", "--value", unit).stdout.strip()
+    require(pid.isdecimal() and int(pid) > 0, "controller PID unavailable")
+    return pid
+
+
+def bridge_process_state(unit):
+    # Inspect only non-secret process metadata, never the container environment.
+    fields = cmd("docker", "inspect", "--format",
+                 "{{.Id}} {{.State.Running}} {{.State.ExitCode}} {{.RestartCount}}",
+                 unit).stdout.split()
+    require(len(fields) == 4 and re.fullmatch(r"[0-9a-f]{64}", fields[0])
+            and fields[1] in ("true", "false") and fields[2].isdecimal()
+            and fields[3].isdecimal(), "temporary bridge process metadata unavailable")
+    return tuple(fields)
+
+
+def crash_guard(unit, pid, container_id):
+    require(controller_pid(unit) == pid, "controller stopped or restarted during crash recovery")
+    require(bridge_process_state(unit) == (container_id, "false", "137", "0"),
+            "temporary bridge did not remain SIGKILL-stopped")
+
+
+def bridge_crash_test(c, ca, token, table, target, unit):
+    say("=== BRIDGE CRASH RECOVERY; DO NOT RUN THE HA SCRIPT ===")
+    status = bridge_request(c, ca, token)
+    require(all(observe_native(c, ca, token, table, target, "BASELINE", status)),
+            "healthy native baseline not established; no message sent")
+    status = idle_status(c, ca, token, status)
+    check_resolved_scope(target)
+    require(re.fullmatch(r"flightwall-on-demand-[0-9a-f]{16}", unit)
+            and unit != OLD and table == "flightwall_lab_" + unit.rsplit("-", 1)[1],
+            "unexpected temporary crash-test scope")
+    pid = controller_pid(unit)
+    container_id, running, exit_code, restarts = bridge_process_state(unit)
+    require((running, exit_code, restarts) == ("true", "0", "0"),
+            "temporary bridge is not freshly running")
+    active, before = observations(table)
+    require(not active, "unexpected diversion before crash-test message")
+    started = time.monotonic()
+    receipt = mutate(c, ca, token, status, "PUT", line1="BRIDGE CRASH TEST",
+                     line2="AUTO RESTORE", ttl_seconds=BRIDGE_CRASH_TTL)
+    wait_served(c, ca, token, receipt, table, before, CLEAR_DELIVERY_WAIT)
+    current = bridge_request(c, ca, token)
+    require(current.get("desired_state") == "message"
+            and current.get("epoch") == receipt["epoch"]
+            and current.get("revision") == receipt["revision"],
+            "crash-test message no longer active")
+    require(controller_pid(unit) == pid
+            and bridge_process_state(unit) == (container_id, "true", "0", "0"),
+            "temporary processes changed before crash")
+    active, after = observations(table)
+    require(active and counter_delta(before, after)["local_input"] > 0,
+            "active device diversion not established; no crash induced")
+    require(time.monotonic() - started < 60, "crash-test preparation exceeded deadline")
+    say("Active message and temporary diversion verified: PASS")
+    # Kill only the immutable ID of the newly started, no-restart lab bridge.
+    # Leave the controller, diagnostic table and independent rollback running.
+    cmd("docker", "kill", "--signal=KILL", container_id, timeout=15)
+    say("Temporary bridge SIGKILL issued; no clear or expiry requested.")
+    crash_guard(unit, pid, container_id)
+    time.sleep(7)
+    crash_guard(unit, pid, container_id)
+    active, before = observations(table)
+    require(not active, "diversion still active after crash grace period")
+    say("Diversion inactive after crash grace period: PASS")
+    say(f"=== NATIVE RECOVERY WITH BRIDGE STOPPED ({BRIDGE_CRASH_RECOVERY_SECONDS}s) ===")
+    begin = time.time()
+    captures = capture_window(recovery_filters(DEVICE), BRIDGE_CRASH_RECOVERY_SECONDS)
+    end = time.time()
+    crash_guard(unit, pid, container_id)
+    active, after = observations(table)
+    evidence = recovery_phase(captures, DEVICE, target, begin, end, "AFTER BRIDGE CRASH")
+    delta = counter_delta(before, after)
+    outside = {p[3] for p in captures["posts"] if p[1] == DEVICE and p[4] == 80} - set(target_tuple(target))
+    say(f"Distinct flight POST destinations outside scope: {len(outside)}")
+    say(f"Native outbound packets: {delta['native_to_api']}")
+    say(f"Native inbound packets: {delta['native_from_api']}")
+    say(f"Redirected INPUT packets: {delta['local_input']}")
+    say("Same controller PID and killed bridge verified: PASS")
+    require(time.monotonic() - started < BRIDGE_CRASH_TTL,
+            "recovery observation exceeded original message lifetime")
+    check_resolved_scope(target)
+    passed = (not outside and not active and all(len(p) < 500 for p in captures.values())
+              and delta["local_input"] == 0 and delta["native_to_api"] > 0
+              and delta["native_from_api"] > 0 and evidence["posts"] > 0
+              and evidence["response_data"] > 0)
+    say("BRIDGE CRASH NATIVE ROUTING: " + ("PASS" if passed else "INCONCLUSIVE"))
+    say("BRIDGE CRASH HTTP SUCCESS: " +
+        ("PASS" if passed and evidence["http_2xx"] else "INCONCLUSIVE"))
+    require(passed and evidence["http_2xx"], "native recovery after bridge crash not established")
+    say("Recovery verified before controller cleanup and before original message expiry.")
+
+
 def post_cleanup_recovery(target):
     say(f"=== READ-ONLY OBSERVATION AFTER VERIFIED CLEANUP ({POST_CLEANUP_SECONDS}s) ===")
     require(not any(t.startswith("flightwall_lab_") for t in tables()),
@@ -823,11 +923,12 @@ def main():
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
     modes.add_argument("--multi-test", action="store_true", help="verified hostname multi-address clear/expiry test")
+    modes.add_argument("--bridge-crash-test", action="store_true", help="bounded crash of only the temporary lab bridge")
     modes.add_argument("--hostname-test", action="store_true", help="bounded runtime hostname refresh with native traffic evidence")
     modes.add_argument("--recovery-test", action="store_true", help="single message and continuous recovery observation")
     modes.add_argument("--passive-only", action="store_true", help="read-only poll cadence and connection investigation")
     a = ap.parse_args()
-    hostname_mode = a.hostname_test
+    hostname_mode = a.hostname_test or a.bridge_crash_test
     a.multi_test = a.multi_test or hostname_mode
     require(socket.gethostname().split(".")[0].lower() == a.host.lower(), "wrong gateway host")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", a.existing_container)
@@ -990,7 +1091,10 @@ def main():
             time.sleep(1)
         else:
             raise PreflightError("controller failed to arm")
-        if a.recovery_test:
+        if a.bridge_crash_test:
+            diagnostic_started = True
+            bridge_crash_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
+        elif a.recovery_test:
             diagnostic_started = True
             recovery_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target)
         elif a.multi_test:
@@ -1038,9 +1142,10 @@ def main():
                 say(f"Controller successful hostname lookups: {lookups}")
                 say(f"Controller lookups during active diversion: {active_lookups}")
                 say("Initial hostname scope stable: " + ("NO" if unstable else "YES"))
-                say("Runtime hostname refresh evidence: " +
-                    ("PASS" if lookups >= 2 and active_lookups >= 1 and not unstable
-                     else "INCONCLUSIVE"))
+                if not a.bridge_crash_test:
+                    say("Runtime hostname refresh evidence: " +
+                        ("PASS" if lookups >= 2 and active_lookups >= 1 and not unstable
+                         else "INCONCLUSIVE"))
         shutil.rmtree(root)
         say("Original bridge and HA enrollment preserved.")
         # Include a final read-only window on normal or inconclusive tests,
