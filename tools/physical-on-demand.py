@@ -1057,6 +1057,180 @@ def ha_restart_test(c, ca, token, table, target, unit):
     say("Combine with HA-side process restart and action evidence; no visual claim.")
 
 
+CONTROL_OUTAGE_SECONDS = 75
+CONTROL_OUTAGE_OBSERVATION = 35
+CONTROL_OUTAGE_TTL = 220
+
+
+def control_outage_batch(table, address, port, seconds=CONTROL_OUTAGE_SECONDS):
+    """Drop only LOCAL output to the temporary control listener, with kernel expiry."""
+    require(re.fullmatch(r"flightwall_lab_[0-9a-f]{16}", table)
+            and str(ipaddress.IPv4Address(address)) == address
+            and ipaddress.IPv4Address(address).is_private
+            and not ipaddress.IPv4Address(address).is_multicast
+            and type(port) is int and 1024 <= port <= 65535
+            and type(seconds) is int and 1 <= seconds <= CONTROL_OUTAGE_SECONDS,
+            "invalid temporary control outage scope")
+    return (
+        f"add set ip {table} fault_ports {{ type inet_service; flags timeout; }}\n"
+        f"add counter ip {table} fault_drops\n"
+        f"add chain ip {table} fault_output {{ type filter hook output priority 0; policy accept; }}\n"
+        f'add rule ip {table} fault_output oifname "lo" ip daddr {address} '
+        f"tcp dport @fault_ports counter name fault_drops drop\n"
+        f"add element ip {table} fault_ports {{ {port} timeout {seconds}s }}\n"
+    )
+
+
+def control_outage_state(table):
+    raw = json.loads(cmd(NFT, "-j", "list", "table", "ip", table, timeout=3).stdout)
+    enabled = None
+    drops = None
+    for entry in raw["nftables"]:
+        aset = entry.get("set", {})
+        if aset.get("name") == "fault_ports":
+            enabled = bool(aset.get("elem", []))
+        counter = entry.get("counter", {})
+        if counter.get("name") == "fault_drops":
+            drops = counter.get("packets")
+    require(enabled is not None and type(drops) is int and drops >= 0,
+            "temporary control outage evidence unavailable")
+    return enabled, drops
+
+
+def verify_local_control_route(address):
+    routes = json.loads(cmd("ip", "-j", "-4", "route", "get", address).stdout)
+    require(len(routes) == 1 and routes[0].get("type") == "local"
+            and routes[0].get("dev") == "lo"
+            and routes[0].get("dst") == address,
+            "control endpoint is not a local loopback route")
+
+
+def require_control_timeout(c, ca, token, table):
+    before_enabled, before_drops = control_outage_state(table)
+    require(before_enabled, "control outage not active")
+    try:
+        bridge_request(c, ca, token)
+    except TimeoutError:
+        pass
+    else:
+        raise PreflightError("control endpoint did not time out")
+    enabled, drops = control_outage_state(table)
+    require(enabled and drops > before_drops,
+            "control timeout was not corroborated by scoped packet drops")
+
+
+def control_outage_test(c, ca, token, table, target, unit):
+    say("=== SCOPED CONTROL CONNECTION OUTAGE; DO NOT RUN THE HA SCRIPT ===")
+    require(re.fullmatch(r"flightwall-on-demand-[0-9a-f]{16}", unit)
+            and unit != OLD and table == "flightwall_lab_" + unit.rsplit("-", 1)[1],
+            "unexpected temporary control outage scope")
+    rollback_timer_guard(unit)
+    verify_local_control_route(CONTROL)
+    pid = controller_pid(unit)
+    container = bridge_process_state(unit)
+    require(container[1:] == ("true", "0", "0"), "temporary bridge not freshly running")
+
+    def guard():
+        rollback_timer_guard(unit)
+        require(controller_pid(unit) == pid and bridge_process_state(unit) == container,
+                "bridge or controller changed during control outage")
+
+    initial = bridge_request(c, ca, token)
+    require(all(observe_native(c, ca, token, table, target, "BASELINE", initial)),
+            "healthy native baseline not established")
+    initial = idle_status(c, ca, token, initial)
+    check_resolved_scope(target)
+    active, before = observations(table)
+    require(not active, "unexpected diversion before control outage test")
+    receipt = mutate(c, ca, token, initial, "PUT", line1="CONTROL OUTAGE TEST",
+                     line2="AUTO RECOVERY", ttl_seconds=CONTROL_OUTAGE_TTL)
+    wait_served(c, ca, token, receipt, table, before, CLEAR_DELIVERY_WAIT)
+    original = bridge_request(c, ca, token)
+    seen = time.monotonic()
+    require(original.get("last_served_revision") == receipt["revision"]
+            and original.get("revision") == receipt["revision"]
+            and original.get("epoch") == receipt["epoch"]
+            and original.get("desired_state") == "message"
+            and 165 <= original.get("remaining_seconds", 0) <= CONTROL_OUTAGE_TTL,
+            "original active message not established or insufficient lifetime")
+    active, current = observations(table)
+    require(active and counter_delta(before, current)["local_input"] > 0,
+            "active physical diversion not established")
+    guard()
+    verify_local_control_route(CONTROL)
+    started = time.monotonic()
+    cmd(NFT, "-f", "-", timeout=3, data=control_outage_batch(table, CONTROL, c["control_port"]))
+    require_control_timeout(c, ca, token, table)
+    say("Temporary local control timeout, exact scoped drop counter: PASS")
+    # Do not clear or renew the outage. The kernel removes the port element
+    # automatically, including if the launcher/controller dies.
+    time.sleep(7)
+    guard()
+    require_control_timeout(c, ca, token, table)
+    active, before = observations(table)
+    require(not active, "diversion still active during control timeout")
+    say("Native route restored while control connection unavailable: PASS")
+    begin = time.time()
+    captures = capture_window(recovery_filters(DEVICE), CONTROL_OUTAGE_OBSERVATION)
+    end = time.time()
+    guard()
+    require_control_timeout(c, ca, token, table)
+    active, after = observations(table)
+    delta = counter_delta(before, after)
+    evidence = recovery_phase(captures, DEVICE, target, begin, end, "CONTROL CONNECTION UNAVAILABLE")
+    outside = {p[3] for p in captures["posts"] if p[1] == DEVICE and p[4] == 80} - set(target_tuple(target))
+    say(f"Distinct flight POST destinations outside scope: {len(outside)}")
+    say(f"Native outbound packets: {delta['native_to_api']}")
+    say(f"Native inbound packets: {delta['native_from_api']}")
+    say(f"Redirected INPUT packets: {delta['local_input']}")
+    require(not outside and not active and all(len(p) < 500 for p in captures.values())
+            and delta["local_input"] == 0 and delta["native_to_api"] > 0
+            and delta["native_from_api"] > 0 and evidence["posts"] > 0
+            and evidence["response_data"] > 0 and evidence["http_2xx"] > 0,
+            "native recovery during control outage not established")
+    say("CONTROL OUTAGE NATIVE ROUTING AND HTTP SUCCESS: PASS")
+    say("Waiting for automatic expiration of the scoped control fault...")
+    deadline = started + CONTROL_OUTAGE_SECONDS + 8
+    while True:
+        guard()
+        require(time.monotonic() < deadline, "control outage element did not expire")
+        enabled, _ = control_outage_state(table)
+        if not enabled:
+            require(time.monotonic() - started >= CONTROL_OUTAGE_SECONDS - 1,
+                    "control outage disappeared before kernel expiration")
+            break
+        time.sleep(1)
+    restored = time.monotonic()
+    say("Kernel control fault expired automatically; same controller and bridge: PASS")
+    # Actual bridge contact must be newer than the end of the fault, not just
+    # the old last_served_revision (which intentionally stays unchanged).
+    deadline = restored + CLEAR_DELIVERY_WAIT
+    while True:
+        guard()
+        require(time.monotonic() < deadline, "message redelivery after control recovery not observed")
+        status = bridge_request(c, ca, token)
+        now = time.monotonic()
+        ha_restart_active(status, original, now - seen)
+        require(status.get("last_served_revision") == original["revision"],
+                "original delivery revision not preserved")
+        active, counters = observations(table)
+        age = status.get("contact_age_seconds")
+        if (active and counters["local_input"] > after["local_input"]
+                and type(age) in (int, float) and math.isfinite(age)
+                and 0 <= age < now - restored):
+            break
+        time.sleep(1)
+    require(not control_outage_state(table)[0], "control fault unexpectedly active again")
+    say("Original message redelivered after control recovery; same revision and original deadline: PASS")
+    check_resolved_scope(target)
+    cleared = mutate(c, ca, token, status, "DELETE")
+    require(all(observe_native(c, ca, token, table, target, "AFTER CONTROL RECOVERY CLEAR", cleared)),
+            "native recovery after clear not established")
+    guard()
+    say("CONTROL CONNECTION OUTAGE RECOVERY: PASS")
+
+
+
 def post_cleanup_recovery(target):
     say(f"=== READ-ONLY OBSERVATION AFTER VERIFIED CLEANUP ({POST_CLEANUP_SECONDS}s) ===")
     require(not any(t.startswith("flightwall_lab_") for t in tables()),
@@ -1215,13 +1389,14 @@ def main():
     modes.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
     modes.add_argument("--multi-test", action="store_true", help="verified hostname multi-address clear/expiry test")
     modes.add_argument("--controller-crash-test", action="store_true", help="bounded crash of only the temporary lab routing controller")
+    modes.add_argument("--control-outage-test", action="store_true", help="bounded temporary local control endpoint timeout and auto-recovery")
     modes.add_argument("--ha-restart-test", action="store_true", help="observe disposable HA actions and restart without changing HA on this host")
     modes.add_argument("--bridge-crash-test", action="store_true", help="bounded crash of only the temporary lab bridge")
     modes.add_argument("--hostname-test", action="store_true", help="bounded runtime hostname refresh with native traffic evidence")
     modes.add_argument("--recovery-test", action="store_true", help="single message and continuous recovery observation")
     modes.add_argument("--passive-only", action="store_true", help="read-only poll cadence and connection investigation")
     a = ap.parse_args()
-    hostname_mode = a.hostname_test or a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test
+    hostname_mode = a.hostname_test or a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test or a.control_outage_test
     a.multi_test = a.multi_test or hostname_mode
     require(socket.gethostname().split(".")[0].lower() == a.host.lower(), "wrong gateway host")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", a.existing_container)
@@ -1317,6 +1492,11 @@ def main():
         cmd(NFT, "-c", "-f", "-", data=f"create table ip {table}\n" +
             observer_batch(table, config))
         say("Scoped diagnostic counter rules (check only): PASS")
+        if a.control_outage_test:
+            verify_local_control_route(CONTROL)
+            cmd(NFT, "-c", "-f", "-", data=f"create table ip {table}\n" +
+                control_outage_batch(table, CONTROL, c["control_port"]))
+            say("Scoped, expiring loopback control fault rule (check only): PASS")
         verify_passive_filters(recovery_filters(DEVICE) if a.recovery_test or a.multi_test else passive_filters(DEVICE))
     # Root-owned staging; original container, configuration, CA, and HA enrollment untouched.
     root = Path(tempfile.mkdtemp(prefix="flightwall-on-demand.", dir="/run"))
@@ -1352,7 +1532,7 @@ def main():
         cmd("systemd-run", "--unit", unit + "-rollback", "--on-active=390s",
             "/usr/bin/python3", "-I", str(script), "rollback", str(root))
         armed = True
-        if a.controller_crash_test or a.ha_restart_test:
+        if a.controller_crash_test or a.ha_restart_test or a.control_outage_test:
             rollback_timer_guard(unit)
         cmd("docker", "run", "-d", "--name", unit, "--network", "host",
             "--user", f"{st.st_uid}:{st.st_gid}", "--cap-drop=ALL",
@@ -1393,6 +1573,9 @@ def main():
         if a.controller_crash_test:
             diagnostic_started = True
             controller_crash_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
+        elif a.control_outage_test:
+            diagnostic_started = True
+            control_outage_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
         elif a.ha_restart_test:
             diagnostic_started = True
             ha_restart_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
@@ -1447,7 +1630,7 @@ def main():
                 say(f"Controller successful hostname lookups: {lookups}")
                 say(f"Controller lookups during active diversion: {active_lookups}")
                 say("Initial hostname scope stable: " + ("NO" if unstable else "YES"))
-                if not (a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test):
+                if not (a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test or a.control_outage_test):
                     say("Runtime hostname refresh evidence: " +
                         ("PASS" if lookups >= 2 and active_lookups >= 1 and not unstable
                          else "INCONCLUSIVE"))
