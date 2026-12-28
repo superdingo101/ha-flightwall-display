@@ -11,10 +11,12 @@ import uuid
 
 import certificates as certs
 import renewal
+import install_renewal
 import stage
 
 
-class RenewalTests(unittest.TestCase):
+class StagedFixture:
+
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
@@ -49,6 +51,8 @@ class RenewalTests(unittest.TestCase):
     def snapshot(self):
         return certs.read_snapshot(self.root, self.root)[0]
 
+
+class RenewalTests(StagedFixture, unittest.TestCase):
     def test_not_due_has_no_network_or_change(self):
         before = self.snapshot()
         renewal.renew(self.root)
@@ -119,3 +123,57 @@ class LockTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 with certs.certificate_guard():
                     self.fail('concurrent certificate operation allowed')
+
+class InstallTests(StagedFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.tools = self.base / 'lib' / 'flightwall-display'
+        self.tools.parent.mkdir()
+        self.units = self.base / 'systemd'
+        self.units.mkdir()
+        self.source = Path(stage.__file__).parent
+        for module, name, value in (
+            (renewal, 'ROOT', self.root), (install_renewal, 'TOOLS', self.tools),
+            (install_renewal, 'UNITS', self.units),
+            (install_renewal, 'ROOT_UID', os.geteuid()),
+        ):
+            self.stack.enter_context(patch.object(module, name, value))
+        self.live = self.stack.enter_context(patch.object(renewal, 'probe', return_value=self.epoch))
+        self.systemctl = self.stack.enter_context(patch.object(stage, 'command', side_effect=self.command))
+        self.commands = []
+
+    def command(self, *args, **kwargs):
+        # Certificates are validated using actual OpenSSL. Only systemd
+        # state transitions are mocked; no host services are touched.
+        import subprocess
+        if args[0] != '/usr/bin/systemctl':
+            return subprocess.run(args, check=True, capture_output=True, **kwargs).stdout
+        self.commands.append(args[1:])
+        return b''
+
+    def test_timer_install_requires_live_bridge_and_is_idempotent(self):
+        self.live.side_effect = ValueError('no service')
+        with self.assertRaises(ValueError):
+            install_renewal.install(self.source)
+        self.assertFalse(self.tools.exists())
+        self.assertEqual(self.commands, [])
+        self.live.side_effect = None
+        install_renewal.install(self.source)
+        self.assertEqual({p.name for p in self.tools.iterdir()}, set(install_renewal.FILES))
+        self.assertEqual({p.name for p in self.units.iterdir()},
+                         {install_renewal.SERVICE, install_renewal.TIMER})
+        before = {p: (p.stat().st_ino, p.read_bytes()) for p in
+                  [*self.tools.iterdir(), *self.units.iterdir()]}
+        install_renewal.install(self.source)
+        self.assertEqual(before, {p: (p.stat().st_ino, p.read_bytes()) for p in before})
+        self.assertIn(('enable', '--now', install_renewal.TIMER), self.commands)
+        self.assertNotIn(('start', install_renewal.SERVICE), self.commands)
+
+    def test_existing_different_systemd_unit_never_overwritten(self):
+        unit = self.units / install_renewal.TIMER
+        unit.write_bytes(b'unrelated file')
+        with self.assertRaises(ValueError):
+            install_renewal.install(self.source)
+        self.assertEqual(unit.read_bytes(), b'unrelated file')
+        self.assertFalse(self.tools.exists())
+        self.assertEqual(self.commands, [])

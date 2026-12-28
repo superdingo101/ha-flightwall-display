@@ -5,6 +5,7 @@ This does not install, start or stop either companion container.
 """
 from __future__ import annotations
 
+import http.client
 import os
 from pathlib import Path
 import stat
@@ -20,12 +21,13 @@ UNITS = Path('/etc/systemd/system')
 FILES = ('stage.py', 'certificates.py', 'renewal.py')
 SERVICE = 'flightwall-certificate-renewal.service'
 TIMER = 'flightwall-certificate-renewal.timer'
+ROOT_UID = 0
 
 
 def checked_directory(path, mode=None):
     certs.safe_path(path)
     info = path.lstat()
-    certs.require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and info.st_gid == 0
+    certs.require(stat.S_ISDIR(info.st_mode) and info.st_uid == ROOT_UID and info.st_gid == ROOT_UID
                   and not info.st_mode & 0o022 and
                   (mode is None or stat.S_IMODE(info.st_mode) == mode),
                   'unsafe install directory')
@@ -35,7 +37,7 @@ def validate_destination(path, content):
     if path.exists() or path.is_symlink():
         info = path.lstat()
         certs.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
-                      info.st_uid == 0 and info.st_gid == 0 and
+                      info.st_uid == ROOT_UID and info.st_gid == ROOT_UID and
                       stat.S_IMODE(info.st_mode) == 0o644 and
                       stage.read_file(path, 131072) == content,
                       'existing renewal file differs; use reviewed upgrade procedure')
@@ -87,7 +89,8 @@ def main():
         certs.require(os.geteuid() == 0, 'run as authorized gateway administrator')
         os.umask(0o077)
         install(Path(__file__).resolve().parent)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, subprocess.SubprocessError,
+            http.client.HTTPException):
         print('Renewal timer installation not completed. Existing differing files were not '
               'overwritten. Inspect systemd status before retrying. No containers or routes changed.',
               file=sys.stderr)

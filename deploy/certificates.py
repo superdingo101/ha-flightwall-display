@@ -358,7 +358,8 @@ def main(argv=None):
         require(not args.confirm_ca_change or args.action in ('rotate-ca', 'rollback'),
                 'CA change approval is for CA rotation or rollback')
         if args.action == 'status':
-            return status(args.root)
+            with certificate_guard():
+                return status(args.root)
         maintain(args.root, args.action, source=args.from_backup, force=args.force,
                  confirm_ca=args.confirm_ca_change)
         return 0
