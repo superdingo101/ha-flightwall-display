@@ -282,7 +282,8 @@ class LauncherTests(unittest.TestCase):
     def test_controller_crash_state_reads_only_expected_properties(self):
         alive, _ = self.controller_states()
         full = "\n".join(f"{k}={v}" for k, v in alive.items())
-        for output, valid in [(full, True), (full + "\nOther=1", False), ("MainPID=123", False)]:
+        for output, valid in [(full, True), (full + "\nOther=1", False),
+                              (full + "\nMainPID=456", False), ("MainPID=123", False)]:
             with self.subTest(valid=valid), patch.object(lab, "cmd", return_value=subprocess.CompletedProcess([], 0, output, "")) as command:
                 if valid:
                     self.assertEqual(lab.controller_crash_state("temporary"), alive)
@@ -292,6 +293,56 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(command.call_args.args[:2], ("systemctl", "show"))
                 self.assertEqual(command.call_args.args[-1], "temporary")
                 self.assertEqual(command.call_args.kwargs["timeout"], 3)
+                command.assert_called_once()
+
+    def test_systemd_252_omitted_stop_hooks_verified_via_dbus(self):
+        alive, killed = self.controller_states()
+        for prefix in ("flightwall-crash-rehearsal-", "flightwall-on-demand-"):
+            unit = prefix + "0123456789abcdef"
+            path = "/org/freedesktop/systemd1/unit/" + prefix.replace("-", "_2d") + "0123456789abcdef_2eservice"
+            for state in (alive, killed):
+                for missing in (("ExecStop",), ("ExecStopPost",), ("ExecStop", "ExecStopPost")):
+                    with self.subTest(unit=unit, state=state["ActiveState"], missing=missing):
+                        output = "\n".join(f"{k}={v}" for k, v in state.items() if k not in missing)
+                        results = [subprocess.CompletedProcess([], 0, output, "")]
+                        results += [subprocess.CompletedProcess([], 0, "a(sasbttttuii) 0\n", "") for _ in missing]
+                        with patch.object(lab, "cmd", side_effect=results) as command:
+                            actual = lab.controller_crash_state(unit)
+                            self.assertEqual(actual, state)
+                            self.assertTrue(lab.controller_crash_alive(actual) if state == alive
+                                            else lab.controller_crash_killed(actual, alive))
+                            self.assertEqual(command.call_count, 1 + len(missing))
+                            for key, call in zip(missing, command.call_args_list[1:]):
+                                self.assertEqual(call.args, ("busctl", "get-property", "org.freedesktop.systemd1", path,
+                                                             "org.freedesktop.systemd1.Service", key))
+                                self.assertEqual(call.kwargs, {"timeout": 3, "check": False})
+
+    def test_systemd_252_missing_stop_hooks_never_assumed_empty(self):
+        alive, _ = self.controller_states()
+        unit = "flightwall-on-demand-0123456789abcdef"
+        output = "\n".join(f"{k}={v}" for k, v in alive.items() if k != "ExecStopPost")
+        first = subprocess.CompletedProcess([], 0, output, "")
+        for result in (
+            subprocess.CompletedProcess([], 1, "a(sasbttttuii) 0", "error"),
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 0, 'a(sasbttttuii) 1 "/usr/bin/true"', ""),
+            subprocess.CompletedProcess([], 0, "s 0", ""),
+            subprocess.CompletedProcess([], 0, "a(sasbttttuii) 0\nextra", ""),
+        ):
+            with self.subTest(result=result), patch.object(lab, "cmd", side_effect=[first, result]) as command:
+                with self.assertRaisesRegex(lab.PreflightError, "empty stop-hook metadata not verified"):
+                    lab.controller_crash_state(unit)
+                self.assertEqual(command.call_count, 2)
+        with patch.object(lab, "cmd", return_value=first) as command:
+            with self.assertRaisesRegex(lab.PreflightError, "metadata scope"):
+                lab.controller_crash_state("unrelated-service")
+            command.assert_called_once()
+        # An explicitly configured hook must not be hidden by a missing one.
+        with patch.object(lab, "cmd", side_effect=[
+            subprocess.CompletedProcess([], 0, output.replace("ExecStop=", "ExecStop=/usr/bin/true"), ""),
+            subprocess.CompletedProcess([], 0, "a(sasbttttuii) 0", ""),
+        ]):
+            self.assertFalse(lab.controller_crash_alive(lab.controller_crash_state(unit)))
 
     def test_controller_crash_requires_same_bridge_and_active_message(self):
         receipt = {"epoch": "e", "revision": 1}
