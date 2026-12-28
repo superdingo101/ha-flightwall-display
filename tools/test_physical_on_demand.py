@@ -79,15 +79,16 @@ class LauncherTests(unittest.TestCase):
     def test_main_order_and_start_failure_cleanup(self):
         from contextlib import ExitStack
         from types import SimpleNamespace
-        for failed, automatic, recovery, multi, hostname, crash in (
-            (False,False,False,False,False,False),(True,False,False,False,False,False),
-            (False,True,False,False,False,False),(True,True,False,False,False,False),
-            (False,False,True,False,False,False),(True,False,True,False,False,False),
-            (False,False,False,True,False,False),(True,False,False,True,False,False),
-            (False,False,False,False,True,False),(True,False,False,False,True,False),
-            (False,False,False,False,False,True),(True,False,False,False,False,True),
+        for failed, automatic, recovery, multi, hostname, crash, controller in (
+            (False,False,False,False,False,False,False),(True,False,False,False,False,False,False),
+            (False,True,False,False,False,False,False),(True,True,False,False,False,False,False),
+            (False,False,True,False,False,False,False),(True,False,True,False,False,False,False),
+            (False,False,False,True,False,False,False),(True,False,False,True,False,False,False),
+            (False,False,False,False,True,False,False),(True,False,False,False,True,False,False),
+            (False,False,False,False,False,True,False),(True,False,False,False,False,True,False),
+            (False,False,False,False,False,False,True),(True,False,False,False,False,False,True),
         ):
-            with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi, hostname=hostname, crash=crash), tempfile.TemporaryDirectory() as d:
+            with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi, hostname=hostname, crash=crash, controller=controller), tempfile.TemporaryDirectory() as d:
                 base = Path(d)
                 config = base / "config"
                 config.mkdir()
@@ -135,7 +136,7 @@ class LauncherTests(unittest.TestCase):
                     elif a[:3] == ("systemd-run", "--unit", unit):
                         route_cfg = json.loads((root / "route.json").read_text())
                         scope_cfg = json.loads((root / "scope.json").read_text())
-                        if hostname or crash:
+                        if hostname or crash or controller:
                             self.assertEqual(route_cfg["api_hostname"], lab.API_HOST)
                             self.assertNotIn("destinations", route_cfg)
                             self.assertEqual(scope_cfg["observer_targets"], ["1.1.1.1", "8.8.8.8"])
@@ -143,6 +144,10 @@ class LauncherTests(unittest.TestCase):
                             self.assertNotIn("api_hostname", route_cfg)
                             self.assertIn("destinations", route_cfg)
                             self.assertNotIn("observer_targets", scope_cfg)
+                        self.assertEqual(any(x.startswith("ExecStopPost=") for x in a), not controller)
+                        if controller:
+                            self.assertIn("Restart=no", a)
+                            self.assertIn("KillMode=control-group", a)
                         if failed:
                             raise subprocess.CalledProcessError(1, a)
                         table_set.add(table)
@@ -164,6 +169,10 @@ class LauncherTests(unittest.TestCase):
                     argv.append("--hostname-test")
                 if crash:
                     argv.append("--bridge-crash-test")
+                if controller:
+                    argv.append("--controller-crash-test")
+                rehearsal = unittest.mock.Mock(side_effect=lambda _: events.append(("rehearse",)))
+                controller_test = unittest.mock.MagicMock()
                 crash_test = unittest.mock.MagicMock()
                 auto = unittest.mock.MagicMock()
                 recover = unittest.mock.MagicMock()
@@ -181,7 +190,8 @@ class LauncherTests(unittest.TestCase):
                         (lab, "discover_targets", lambda: ("1.1.1.1","8.8.8.8")),
                         (lab, "verify_status", lambda *a: None), (lab, "say", lambda *a: None),
                         (lab, "automatic_test", auto), (lab, "recovery_test", recover),
-                        (lab, "bridge_crash_test", crash_test),
+                        (lab, "bridge_crash_test", crash_test), (lab, "controller_crash_test", controller_test),
+                        (lab, "rehearse_controller_crash", rehearsal),
                         (lab, "post_cleanup_recovery", post_cleanup), (lab, "observations", lambda *a: (False,{})),
                         (lab.time, "sleep", lambda *a: None), (lab.secrets, "token_hex", lambda _: ident),
                         (lab.tempfile, "mkdtemp", lambda **kw: str(root)),
@@ -202,13 +212,189 @@ class LauncherTests(unittest.TestCase):
                 route = next(i for i, a in enumerate(events) if a[:3] == ("systemd-run", "--unit", unit))
                 self.assertLess(arm, bridge)
                 self.assertLess(bridge, route)
-                if automatic or recovery or multi or hostname or crash:
+                if automatic or recovery or multi or hostname or crash or controller:
                     self.assertLess(events.index((lab.NFT,"-c","-f","-")),arm)
                 self.assertEqual(auto.call_count, int((automatic or multi or hostname) and not failed))
                 self.assertEqual(recover.call_count, int(recovery and not failed))
                 self.assertEqual(crash_test.call_count, int(crash and not failed))
-                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname or crash) and not failed))
+                self.assertEqual(controller_test.call_count, int(controller and not failed))
+                if controller:
+                    self.assertLess(events.index(("rehearse",)), arm)
+                    self.assertLess(events.index(("systemctl", "is-active", unit+"-rollback.timer")), bridge)
+                self.assertEqual(rehearsal.call_count, int(controller))
+                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname or crash or controller) and not failed))
                 self.assertIn(("systemctl", "stop", unit+"-rollback.timer"), events)
+
+    @staticmethod
+    def controller_states():
+        alive = {
+            "ActiveState": "active", "SubState": "running", "MainPID": "123",
+            "ControlPID": "0", "ExecMainPID": "123", "ExecMainStartTimestampMonotonic": "123456",
+            "ExecMainCode": "0", "ExecMainStatus": "0", "Result": "success",
+            "Restart": "no", "NRestarts": "0", "KillMode": "control-group",
+            "ExecStop": "", "ExecStopPost": "",
+        }
+        killed = {**alive, "ActiveState": "failed", "SubState": "failed", "MainPID": "0",
+                  "ExecMainCode": "2", "ExecMainStatus": "9", "Result": "signal"}
+        return alive, killed
+
+    def test_controller_crash_state_policy_and_exact_death(self):
+        alive, killed = self.controller_states()
+        self.assertEqual(set(alive), set(lab.CONTROLLER_CRASH_PROPERTIES))
+        self.assertTrue(lab.controller_crash_alive(alive))
+        self.assertTrue(lab.controller_crash_killed(killed, alive))
+        self.assertFalse(lab.controller_crash_killed(alive, alive))
+        for k, v in [
+            ("Restart", "always"), ("NRestarts", "1"), ("KillMode", "process"),
+            ("ExecStop", "some command"), ("ExecStopPost", "some cleanup"),
+            ("ExecMainPID", "124"), ("ControlPID", "125"), ("MainPID", "456"),
+            ("ExecMainStartTimestampMonotonic", "9999"), ("ExecMainCode", "1"),
+            ("ExecMainStatus", "15"), ("Result", "exit-code"), ("ActiveState", "inactive"),
+        ]:
+            with self.subTest(key=k):
+                self.assertFalse(lab.controller_crash_killed({**killed, k: v}, alive))
+                if k in ("Restart", "NRestarts", "KillMode", "ExecStop", "ExecStopPost",
+                         "ExecMainPID", "ControlPID", "ActiveState"):
+                    self.assertFalse(lab.controller_crash_alive({**alive, k: v}))
+
+    def test_inert_crash_rehearsal_is_bounded_and_cleans_up(self):
+        alive, killed = self.controller_states()
+        ident = "0123456789abcdef"
+        unit = "flightwall-crash-rehearsal-" + ident
+        completed = subprocess.CompletedProcess([], 0, "inactive\n", "")
+        for success in (True, False):
+            with self.subTest(success=success), patch.object(lab, "cmd", return_value=completed) as command, patch.object(lab, "controller_crash_state", return_value=alive if success else killed), patch.object(lab, "wait_controller_killed") as wait, patch.object(lab, "say"):
+                if success:
+                    lab.rehearse_controller_crash(ident)
+                    wait.assert_called_once_with(unit, alive)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.rehearse_controller_crash(ident)
+                    wait.assert_not_called()
+                calls = [x.args for x in command.call_args_list]
+                self.assertEqual(calls[0][:3], ("systemd-run", "--unit", unit))
+                self.assertIn("RuntimeMaxSec=20s", calls[0])
+                self.assertEqual(calls[0][-2:], ("/usr/bin/sleep", "20"))
+                self.assertIn(("systemctl", "stop", unit), calls)
+                self.assertIn(("systemctl", "reset-failed", unit), calls)
+                self.assertEqual(sum(x[:2] == ("systemctl", "kill") for x in calls), int(success))
+
+    def test_controller_crash_state_reads_only_expected_properties(self):
+        alive, _ = self.controller_states()
+        full = "\n".join(f"{k}={v}" for k, v in alive.items())
+        for output, valid in [(full, True), (full + "\nOther=1", False), ("MainPID=123", False)]:
+            with self.subTest(valid=valid), patch.object(lab, "cmd", return_value=subprocess.CompletedProcess([], 0, output, "")) as command:
+                if valid:
+                    self.assertEqual(lab.controller_crash_state("temporary"), alive)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.controller_crash_state("temporary")
+                self.assertEqual(command.call_args.args[:2], ("systemctl", "show"))
+                self.assertEqual(command.call_args.args[-1], "temporary")
+                self.assertEqual(command.call_args.kwargs["timeout"], 3)
+
+    def test_controller_crash_requires_same_bridge_and_active_message(self):
+        receipt = {"epoch": "e", "revision": 1}
+        valid = {**receipt, "desired_state": "message", "last_served_revision": 1, "remaining_seconds": 10}
+        container = "a" * 64
+        for status, process, passed in [
+            (valid, (container, "true", "0", "0"), True),
+            ({**valid, "revision": 2}, (container, "true", "0", "0"), False),
+            ({**valid, "epoch": "new"}, (container, "true", "0", "0"), False),
+            ({**valid, "remaining_seconds": 0}, (container, "true", "0", "0"), False),
+            ({**valid, "desired_state": "idle"}, (container, "true", "0", "0"), False),
+            ({**valid, "last_served_revision": None}, (container, "true", "0", "0"), False),
+            (valid, (container, "false", "137", "0"), False),
+            (valid, (container, "true", "0", "1"), False),
+        ]:
+            with self.subTest(status=status, process=process), patch.object(lab, "bridge_process_state", return_value=process), patch.object(lab, "bridge_request", return_value=status):
+                if passed:
+                    lab.controller_crash_bridge_guard({}, None, "token", "temporary", container, receipt)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.controller_crash_bridge_guard({}, None, "token", "temporary", container, receipt)
+
+    def test_controller_crash_proves_kernel_expiry_before_cleanup(self):
+        from contextlib import ExitStack
+        container = "a" * 64
+        unit = "flightwall-on-demand-0123456789abcdef"
+        table = "flightwall_lab_0123456789abcdef"
+        target = ("1.1.1.1", "8.8.8.8")
+        alive, killed = self.controller_states()
+        idle = {"epoch": "e", "revision": 0, "desired_state": "idle"}
+        message = {"epoch": "e", "revision": 1, "desired_state": "message"}
+        low = {"native_to_api": 10, "native_from_api": 10, "local_input": 0}
+        diverted = {**low, "local_input": 6}
+        native = {"native_to_api": 20, "native_from_api": 20, "local_input": 6}
+        for case in ("pass", "wrong_scope", "no_timer", "hook_present", "bad_baseline",
+                     "undelivered", "changed_controller", "inactive_before_kill", "no_redirect",
+                     "not_killed", "already_expired", "lease_retained", "bridge_changed",
+                     "controller_restarted", "outside_scope", "local_packets", "no_http", "ttl_expired"):
+            with self.subTest(case=case), ExitStack() as stack:
+                caps = {k: [] for k in lab.recovery_filters(lab.DEVICE)}
+                if case == "outside_scope":
+                    caps["posts"] = [(1, lab.DEVICE, 1234, "9.9.9.9", 80)]
+                evidence = dict(posts=2, response_data=2, http_2xx=int(case != "no_http"))
+                mock = unittest.mock.Mock
+                command = mock()
+                clock = [0]
+                def sleep(n):
+                    clock[0] += n
+                def capture(*args):
+                    clock[0] += 181 if case == "ttl_expired" else 55
+                    return caps
+                def bridge_guard(*args):
+                    if case == "bridge_changed" and guard.call_count > 1:
+                        raise lab.PreflightError("bridge changed")
+                guard = mock(side_effect=bridge_guard)
+                states = [
+                    {**alive, "ExecStopPost": "cleanup"} if case == "hook_present" else alive,
+                    {**alive, "ExecMainStartTimestampMonotonic": "999"} if case == "changed_controller" else alive,
+                    killed, killed, alive if case == "controller_restarted" else killed,
+                ]
+                def state(*args):
+                    if case == "not_killed" and state_mock.call_count >= 3:
+                        return alive
+                    return states[state_mock.call_count - 1]
+                state_mock = mock(side_effect=state)
+                timer = mock(side_effect=lab.PreflightError("timer not active") if case == "no_timer" else None)
+                served = mock(side_effect=lab.PreflightError("undelivered") if case == "undelivered" else None)
+                mutation = mock(return_value=message)
+                for attr, value in {
+                    "bridge_request": mock(return_value=idle),
+                    "observe_native": mock(return_value=(True, case != "bad_baseline")),
+                    "idle_status": mock(return_value=idle),
+                    "check_resolved_scope": mock(),
+                    "rollback_timer_guard": timer,
+                    "controller_crash_state": state_mock,
+                    "bridge_process_state": mock(return_value=(container, "true", "0", "0")),
+                    "controller_crash_bridge_guard": guard,
+                    "observations": mock(side_effect=[
+                        (False, low), (case != "inactive_before_kill", low if case == "no_redirect" else diverted),
+                        (case != "already_expired", diverted), (case == "lease_retained", diverted),
+                        (False, {**native, "local_input": 7} if case == "local_packets" else native)]),
+                    "mutate": mutation, "wait_served": served, "cmd": command,
+                    "capture_window": mock(side_effect=capture),
+                    "recovery_phase": mock(return_value=evidence), "say": mock(),
+                }.items():
+                    stack.enter_context(patch.object(lab, attr, value))
+                stack.enter_context(patch.object(lab.time, "sleep", side_effect=sleep))
+                stack.enter_context(patch.object(lab.time, "monotonic", side_effect=lambda: clock[0]))
+                args = ({}, None, "test-token", table, target, lab.OLD if case == "wrong_scope" else unit)
+                if case == "pass":
+                    lab.controller_crash_test(*args)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.controller_crash_test(*args)
+                if case in ("wrong_scope", "no_timer", "hook_present", "bad_baseline",
+                            "undelivered", "changed_controller", "inactive_before_kill", "no_redirect"):
+                    command.assert_not_called()
+                else:
+                    command.assert_called_once_with("systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", unit, timeout=3)
+                    mutation.assert_called_once()
+                    self.assertEqual(mutation.call_args.args[4], "PUT")
+                    self.assertEqual(mutation.call_args.kwargs["ttl_seconds"], 180)
+                    self.assertEqual(served.call_count, 1)
 
     def test_crash_guard_requires_original_controller_and_killed_bridge(self):
         container = "a" * 64
