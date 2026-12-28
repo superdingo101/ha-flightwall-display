@@ -7,6 +7,7 @@ Requires Linux nftables and an explicitly authorized dedicated gateway.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import http.client
 import fcntl
@@ -18,6 +19,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import socket
 import ssl
 import stat
 import subprocess
@@ -39,6 +41,8 @@ DNS_MAX_AGE_SECONDS = 15
 DNS_RETRY_SECONDS = 5
 NFT_TIMEOUT = 2
 LOCK = '/run/flightwall-routing-lab.lock'
+# Linux abstract sockets share the host network namespace across containers.
+GATEWAY_LOCK = '\0flightwall-routing-controller-v1'
 PRIVATE = tuple(ipaddress.IPv4Network(s) for s in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
 
 
@@ -286,8 +290,11 @@ class NftLease:
     Applies to new connections; established NAT mappings follow conntrack.
     """
 
-    def __init__(self, config, *, apply=None):
+    def __init__(self, config, *, apply=None, owner_marker=None):
         self.config = config
+        if owner_marker is not None and not re.fullmatch(r"owner_[0-9a-f]{16}", owner_marker):
+            raise ValueError("invalid owner marker")
+        self.owner_marker = owner_marker
         self.table = 'flightwall_lab_' + secrets.token_hex(8)
         self.apply = apply or self._apply
         self.created = False
@@ -299,11 +306,14 @@ class NftLease:
 
     def start(self):
         c, t = self.config, self.table
-        self.apply(f'create table ip {t}\n'
+        batch = (f'create table ip {t}\n'
                    f'add set ip {t} active_targets {{ type ipv4_addr; flags timeout; }}\n'
                    f'add chain ip {t} preroute {{ type nat hook prerouting priority -101; policy accept; }}\n'
                    f'add rule ip {t} preroute iifname "{c.interface}" ip saddr {c.device} '
                    f'ip daddr @active_targets tcp dport 80 dnat to {c.listener}:{c.device_port}\n')
+        if self.owner_marker is not None:
+            batch += f'add chain ip {t} {self.owner_marker}\n'
+        self.apply(batch)
         self.created = True
 
     def renew(self, milliseconds, *, destinations=None):
@@ -332,18 +342,28 @@ class NftLease:
             self.created = False
 
 
+@contextmanager
+def gateway_guard():
+    # Linux abstract sockets share the host network namespace and release
+    # on process death. The pure lease loop remains independently testable.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as guard:
+        guard.bind(GATEWAY_LOCK)
+        yield
+
+
 def run(config, duration, *, client=None, route=None, clock=time.monotonic,
         sleep=time.sleep, stopped=lambda: False, resolve=resolve_targets):
     client = client or StatusClient(config)
     route = route or NftLease(config)
     hostname = getattr(config, 'api_hostname', None)
     scope = DnsScope(hostname, clock=clock, resolve=resolve) if hostname is not None else None
-    deadline = clock() + duration
+    deadline = None if duration is None else clock() + duration
     route.start()
     active = False
     try:
-        print('FlightWall on-demand routing test armed; idle route unchanged', flush=True)
-        while not stopped() and clock() < deadline:
+        print('FlightWall routing service armed; idle route unchanged' if duration is None else
+              'FlightWall on-demand routing test armed; idle route unchanged', flush=True)
+        while not stopped() and (deadline is None or clock() < deadline):
             started = clock()
             addresses, scope_deadline = scope.current() if scope is not None else ((), 0)
             lease = 0
@@ -352,7 +372,8 @@ def run(config, duration, *, client=None, route=None, clock=time.monotonic,
                     lease = client.read()
                 except (OSError, ValueError, http.client.HTTPException, RecursionError):
                     lease = 0
-            lease = max(0, min(lease, int((deadline - clock()) * 1000)))
+            if deadline is not None:
+                lease = max(0, min(lease, int((deadline - clock()) * 1000)))
             if scope is not None:
                 # Account for the bounded nft transaction as well as the DNS
                 # and HTTPS round trips. Never extend the DNS snapshot lifetime.
@@ -366,7 +387,10 @@ def run(config, duration, *, client=None, route=None, clock=time.monotonic,
             if bool(lease) != active:
                 active = bool(lease)
                 print('Local message diversion active' if active else 'Normal flight routing restored for new connections', flush=True)
-            sleep(max(0, min(POLL_SECONDS - (clock() - started), deadline - clock())))
+            delay = POLL_SECONDS - (clock() - started)
+            if deadline is not None:
+                delay = min(delay, deadline - clock())
+            sleep(max(0, delay))
     finally:
         route.close()
         print('Temporary route table removed', flush=True)
@@ -406,7 +430,8 @@ def main(argv=None):
             if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
                 raise ValueError('unsafe lock')
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            run(config, args.duration, stopped=lambda: stop)
+            with gateway_guard():
+                run(config, args.duration, stopped=lambda: stop)
         finally:
             os.close(fd)
     except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
