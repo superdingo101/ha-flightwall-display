@@ -3,6 +3,7 @@
 No external routes or interfaces are allowed. Uses a nested peer namespace and
 local HTTP stand-ins, never real upstream traffic, credentials or captured data.
 """
+from dataclasses import replace
 import http.server
 import json
 import os
@@ -12,7 +13,7 @@ import threading
 import time
 from uuid import uuid4
 
-from routing.lease import NftLease, Settings
+from routing.lease import API_HOSTNAME, NftLease, Settings
 
 
 def cmd(*args):
@@ -91,6 +92,31 @@ def check():
         tables = json.loads(cmd('nft', '-j', 'list', 'tables'))
         assert not any(x.get('table', {}).get('name') == route.table for x in tables['nftables'])
         print('Kernel scoped diversion, idle restoration, unrelated client/target/port isolation, expiry and cleanup: PASS')
+        # Simulated DNS refresh snapshots, using the same invented local
+        # endpoints. Do not resolve or connect to the real vendor.
+        route = NftLease(replace(cfg, destinations=(), api_hostname=API_HOSTNAME))
+        route.start()
+        poll('NORMAL')
+        poll('OTHER', target='93.184.216.35')
+        route.renew(5000, destinations=('93.184.216.34', '93.184.216.35'))
+        poll('LOCAL')
+        poll('LOCAL', target='93.184.216.35')
+        poll('NORMAL', source='10.42.0.101')
+        poll('PORT443', port=443)
+        route.renew(5000, destinations=('93.184.216.35',))
+        poll('NORMAL')
+        poll('LOCAL', target='93.184.216.35')
+        route.renew(0, destinations=())
+        poll('NORMAL')
+        poll('OTHER', target='93.184.216.35')
+        route.renew(1000, destinations=('93.184.216.35',))
+        poll('LOCAL', target='93.184.216.35')
+        time.sleep(1.25)
+        poll('OTHER', target='93.184.216.35')
+        route.close()
+        tables = json.loads(cmd('nft', '-j', 'list', 'tables'))
+        assert not any(x.get('table', {}).get('name') == route.table for x in tables['nftables'])
+        print('Kernel dynamic scope replacement, clear on DNS loss, expiry and cleanup: PASS')
     finally:
         route.close()
         for server in servers:
