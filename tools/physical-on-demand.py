@@ -2,6 +2,7 @@
 """Owner-run, bounded physical acceptance on an explicitly enrolled lab gateway."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import fcntl
 import http.client
 import ipaddress
@@ -148,6 +149,48 @@ def observations(table):
             "diagnostic counters are not ready")
     return active, counters
 
+def diagnostic_config(config, scope):
+    """Keep the observation scope separate from the controller's dynamic targets."""
+    if config.api_hostname is None:
+        return config
+    require(scope.get("observe") is True, "hostname test requires diagnostics")
+    return replace(config, destinations=public_targets(scope["observer_targets"]))
+
+
+def hostname_lookup(hostname, baseline, resolver):
+    addresses = resolver(hostname)
+    # The controller still validates the result and its freshness independently.
+    same = set(addresses) == set(baseline)
+    say(f"Controller API lookup: {len(addresses)} public addresses; initial scope "
+        + ("matches" if same else "changed"))
+    return addresses
+
+
+HOSTNAME_LOOKUP_LOG = re.compile(
+    r"Controller API lookup: [1-8] public addresses; initial scope (matches|changed)"
+)
+
+
+def hostname_log_evidence(lines):
+    active = False
+    lookups = active_lookups = 0
+    unstable = False
+    for line in lines:
+        if line == "Local message diversion active":
+            active = True
+        elif line in ("Normal flight routing restored for new connections",
+                      "Temporary route table removed"):
+            active = False
+        match = HOSTNAME_LOOKUP_LOG.fullmatch(line)
+        if match:
+            lookups += 1
+            active_lookups += int(active)
+            unstable |= match.group(1) == "changed"
+        if line == "API hostname scope unavailable; normal routing":
+            unstable = True
+    return lookups, active_lookups, unstable
+
+
 def route(root):
     # Import only staged, root-owned reviewed source.
     sys.path.insert(0, str(root / "bridge"))
@@ -155,6 +198,7 @@ def route(root):
     s, _, table = load_scope(root)
     config = lease.Settings.load(str(root / "route.json"))
     lease.verify_ingress(config)
+    diagnostic = diagnostic_config(config, s)
     stop = False
     def handle(*_):
         nonlocal stop
@@ -172,14 +216,20 @@ def route(root):
             def start(self):
                 super().start()
                 try:
-                    self.apply(observer_batch(self.table, self.config))
+                    self.apply(observer_batch(self.table, diagnostic))
                 except BaseException:
                     self.close()
                     raise
 
         r = (ObservedLease if s.get("observe") is True else lease.NftLease)(config)
         r.table = table
-        lease.run(config, DURATION, route=r, stopped=lambda: stop)
+        if config.api_hostname is not None:
+            say("Runtime hostname mode enabled")
+            lease.run(config, DURATION, route=r, stopped=lambda: stop,
+                      resolve=lambda hostname: hostname_lookup(
+                          hostname, diagnostic.destinations, lease.resolve_targets))
+        else:
+            lease.run(config, DURATION, route=r, stopped=lambda: stop)
     finally:
         os.close(fd)
 
@@ -773,9 +823,12 @@ def main():
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
     modes.add_argument("--multi-test", action="store_true", help="verified hostname multi-address clear/expiry test")
+    modes.add_argument("--hostname-test", action="store_true", help="bounded runtime hostname refresh with native traffic evidence")
     modes.add_argument("--recovery-test", action="store_true", help="single message and continuous recovery observation")
     modes.add_argument("--passive-only", action="store_true", help="read-only poll cadence and connection investigation")
     a = ap.parse_args()
+    hostname_mode = a.hostname_test
+    a.multi_test = a.multi_test or hostname_mode
     require(socket.gethostname().split(".")[0].lower() == a.host.lower(), "wrong gateway host")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", a.existing_container)
             is not None, "invalid container name")
@@ -872,7 +925,10 @@ def main():
     # Root-owned staging; original container, configuration, CA, and HA enrollment untouched.
     root = Path(tempfile.mkdtemp(prefix="flightwall-on-demand.", dir="/run"))
     unit = "flightwall-on-demand-" + ident
-    owner_write(root / "scope.json", json.dumps({"id": ident, "observe": a.automatic or a.recovery_test or a.multi_test}))
+    scope = {"id": ident, "observe": a.automatic or a.recovery_test or a.multi_test}
+    if hostname_mode:
+        scope["observer_targets"] = list(target_tuple(target))
+    owner_write(root / "scope.json", json.dumps(scope))
     script = root / "runner.py"
     shutil.copyfile(__file__, script)
     os.chmod(script, 0o600)
@@ -884,7 +940,9 @@ def main():
     owner_write(root / "ca.pem", ca.read_text())
     owner_write(root / "route.json", json.dumps({
         "interface": INTERFACE, "device": DEVICE, "listener": LISTENER,
-        "device_port": c["device_port"], "destinations": list(target_tuple(target)),
+        "device_port": c["device_port"],
+        **({"api_hostname": API_HOST} if hostname_mode else
+           {"destinations": list(target_tuple(target))}),
         "control": CONTROL, "control_port": c["control_port"],
         "display_id": c["display_id"], "ca_file": str(root / "ca.pem"),
         "token_file": str(root / "token"),
@@ -937,6 +995,10 @@ def main():
             recovery_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target)
         elif a.multi_test:
             diagnostic_started = True
+            if hostname_mode:
+                say("=== LIVE HOSTNAME MODE; DO NOT RUN THE HA SCRIPT ===")
+                say("Normal-flight diagnostics retain the preflight address scope.")
+                say("Actual address changes may make this finite test inconclusive.")
             automatic_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target,
                            recovery_seconds=MULTI_RECOVERY_SECONDS)
         elif a.automatic:
@@ -960,12 +1022,25 @@ def main():
             cmd("systemctl", "stop", unit + "-rollback.timer", check=False)
             result = cmd("journalctl", "-u", unit, "--no-pager", "-o", "cat", check=False)
             # Display only known sanitized controller status messages.
-            for line in result.stdout.splitlines():
+            lines = result.stdout.splitlines()
+            for line in lines:
                 if line in {"FlightWall on-demand routing test armed; idle route unchanged",
                             "Local message diversion active",
                             "Normal flight routing restored for new connections",
-                            "Temporary route table removed"}:
+                            "Temporary route table removed"} or (hostname_mode and (
+                        line in {"Runtime hostname mode enabled",
+                                 "API hostname scope unavailable; normal routing"}
+                        or HOSTNAME_LOOKUP_LOG.fullmatch(line)
+                        or re.fullmatch(r"API hostname scope available: [1-8] public addresses", line))):
                     say(line)
+            if hostname_mode:
+                lookups, active_lookups, unstable = hostname_log_evidence(lines)
+                say(f"Controller successful hostname lookups: {lookups}")
+                say(f"Controller lookups during active diversion: {active_lookups}")
+                say("Initial hostname scope stable: " + ("NO" if unstable else "YES"))
+                say("Runtime hostname refresh evidence: " +
+                    ("PASS" if lookups >= 2 and active_lookups >= 1 and not unstable
+                     else "INCONCLUSIVE"))
         shutil.rmtree(root)
         say("Original bridge and HA enrollment preserved.")
         # Include a final read-only window on normal or inconclusive tests,
