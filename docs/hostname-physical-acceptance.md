@@ -259,3 +259,72 @@ No vendor contents are read or stored. The isolated kernel regression uses
 invented local stand-ins and verifies control-port timeout, other port and
 address access, peer access, native traffic, automatic fault expiration and
 cleanup. The physical test remains pending until owner-run evidence.
+
+## Local control connection outage acceptance result
+
+Owner-reported Backup acceptance, December 28, 2026, at reviewed
+`f3a1f53860f9dc1b7747c12f4a608a0cbf01d7a3`:
+
+- All 51 launcher tests passed. Baseline: three flight POSTs, four matched
+  HTTP 2xx markers and zero redirected INPUT packets.
+- Synthetic message served in 5.1s, with active temporary lease and six
+  redirected INPUT packets. The scoped timeout and drop counter passed.
+- While the local control connection was unavailable: 35.1 seconds, three
+  native flight POSTs, four matched HTTP 2xx markers, 25 native outbound
+  and 21 native inbound packets, zero redirected INPUT and no flight
+  destinations outside scope.
+- The kernel control fault expired automatically with the same controller
+  and bridge. Redelivery of the original revision and unchanged deadline
+  passed. Clear and native recovery then passed: four native flight POSTs,
+  five matched HTTP 2xx markers and zero redirected INPUT.
+- Eighteen successful hostname lookups, one while diversion was active;
+  initial address scope stable. Cleanup and original enrollment preservation
+  passed. The 55.1-second post-cleanup observation contained five flight
+  POSTs and nine matched HTTP 2xx markers, no other destinations.
+
+These are packet marker counts, not unique HTTP responses. This closes
+only the bounded local control-connection outage gate; no visual result,
+whole-network outage, or vendor DNS failover is claimed.
+
+## Next bounded acceptance: extended repeated-cycle reliability soak
+
+Run the opt-in `--soak-test` on Backup alone; no HA action, token, or physical
+display observation is required. The launcher uses the same temporary
+controller, bridge, enrollment, verified vendor destination scope,
+5-second kernel lease and independent rollback mechanism. No new fault
+or traffic-forwarding mechanism is introduced.
+
+The finite sequence repeats three clear, replacement-then-clear, and
+automatic-expiry cycles (nine cycles, twelve synthetic message deliveries).
+The launcher requires a healthy native baseline and a 55-second native
+observation after each cycle, following the existing seven-second grace
+period. Each idle window must have positive native forwarding both ways,
+no redirected INPUT, unchanged local delivery, at least two distinct
+matched HTTP 2xx connection tuples and no matched 4xx/5xx markers.
+A DNS change, missing evidence, or out-of-scope flight poll stops the
+experiment instead of widening its scope or claiming a pass.
+
+Every mutation requires the expected prior revision and fresh scope checks.
+Each message and replacement must be served under an active lease with new
+redirected INPUT, maintain the same revision and original decreasing
+deadline during the hold, and clear or expire as expected. The complete
+sequence requires exactly 21 revision increments and the same bridge epoch,
+bridge container ID with no restart, and controller PID at checkpoints.
+The test requires at least 900 seconds of same-process observation,
+adding native idle windows if necessary. Runtime hostname lookup evidence
+must remain stable, including at least one lookup during active diversion.
+A final read-only post-cleanup window requires at least two distinct
+matched 2xx connection tuples, no matched 4xx/5xx or outside-scope flight
+POSTs, stable scope and no temporary routing tables.
+
+Only the explicit root-owned diagnostic soak configuration enables the
+longer controller lifetime (1500 seconds); the systemd cap is 1510 seconds,
+temporary bridge cap 1560 seconds, and independent rollback delay 1590
+seconds. The observer stops within its 1400-second budget and does not
+start another cycle with fewer than 200 seconds remaining. Other modes
+retain their prior bounds. The lease duration is unchanged. Test cleanup
+must verify removal of the exact temporary scope. This is a finite repeated
+transition and sampled traffic reliability test, not continuous traffic or
+visual verification, a multi-day soak, a physical reboot test, or a proof
+of production readiness. The owner should not run other HA display actions
+during the experiment.
