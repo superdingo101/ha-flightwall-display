@@ -75,3 +75,54 @@ This checks fail-open recovery from bridge loss with the controller alive.
 It is not a controller-crash test and does not establish an exact recovery
 latency or physical rendering. A DNS change, an upstream outage, or insufficient
 device polling can yield inconclusive results.
+
+## Bridge-crash acceptance result
+
+Owner-reported Backup test, December 27, 2026, at reviewed
+`779b584e929381cfbb3beae777d21ce19eaec5a9`:
+
+- Active message and temporary diversion verified before SIGKILL.
+- Diversion inactive after crash grace period; same controller PID and killed
+  bridge verified.
+- 55.1-second observation while the bridge was stopped: six native flight
+  POSTs, six matched HTTP 2xx packets, 48 native outbound and 39 native inbound
+  forwarding packets, zero redirected INPUT packets, no out-of-scope flight
+  destinations.
+- Recovery verified before controller cleanup and original message expiry.
+- Original bridge and HA enrollment preserved; final cleanup verified.
+- 55.1-second post-cleanup observation: five flight POSTs and five matched
+  HTTP 2xx packets. No visual confirmation required or claimed.
+
+## Next bounded acceptance: controller crash
+
+The opt-in `--controller-crash-test` mode first rehearses the gateway's real
+systemd SIGKILL/exit-status behavior with an inert, 20-second bounded sleep
+service. It then uses the same dynamic hostname and enrolled device scope,
+with an independently armed rollback timer. Only for this one disposable
+controller unit, no service stop/stop-post hook is installed and restarts are
+explicitly disabled. All other modes retain the existing stop hook. The
+launcher finally block and independent timer still clean the exact test scope;
+the controller's own kernel lease remains capped at five seconds.
+
+After a healthy native baseline, verified synthetic message delivery, an active
+lease and active rollback timer, SIGKILL targets only the exact randomized
+temporary controller service and its children. The bridge stays running. The
+test requires systemd to report the same original main process as killed by
+SIGKILL, no restart, and the active kernel lease still present after process
+death. If the residual lease cannot be observed, results are inconclusive;
+no cleanup is used as a substitute for observing expiry.
+
+After a seven-second grace period, the test requires the same diagnostic table
+to remain present, the active-target set to be empty, the rollback timer still
+armed and the same bridge and message revision still active. During the next
+55 seconds it checks native forwarding both ways, correlated HTTP success,
+zero redirected INPUT packets and no out-of-scope flight POSTs. It requires
+controller death and continued original message state again before cleanup.
+Normal cleanup and a final read-only observation follow. The experiment does
+not deliberately disconnect the gateway, touch production HA, restart the
+original bridge, modify DNS, or flush existing conntrack mappings.
+
+This proves fail-open for new connections if the running controller dies,
+rather than attributing restoration to a cleanup hook or message expiry.
+It does not measure exact recovery latency or guarantee an already established
+NAT connection is migrated, and it does not establish visual rendering.
