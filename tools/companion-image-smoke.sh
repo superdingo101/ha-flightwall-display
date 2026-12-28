@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI-only: never host networking or host firewall in this test.
-set -euo pipefail
+set -Eeuo pipefail
 work=$(mktemp -d)
 name="flightwall-ci-${RANDOM}-$$"
 cleanup() {
@@ -8,6 +8,8 @@ cleanup() {
     sudo rm -rf -- "$work"
 }
 trap cleanup EXIT
+phase=fixture
+trap 'echo "Image smoke test failed during $phase (line $LINENO)" >&2; docker inspect --format "{{.State.Status}} / exit {{.State.ExitCode}}" "$name" >&2 2>/dev/null || true; docker logs --tail 20 "$name" >&2 2>/dev/null || true' ERR
 chmod 755 "$work"
 python3 - "$work" <<'PY'
 import json, pathlib, sys, uuid
@@ -21,12 +23,13 @@ p = pathlib.Path(sys.argv[1])
 (p / 'token').write_text('a' * 43)
 PY
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$work/key.pem" -out "$work/cert.pem" \
-    -days 1 -subj /CN/CI -addext subjectAltName=IP:127.0.0.1 >/dev/null 2>&1
+    -days 1 -subj /CN=CI -addext subjectAltName=IP:127.0.0.1 >/dev/null 2>&1
 sudo chown root:root "$work" "$work/bridge.json" "$work/cert.pem"
 sudo chmod 755 "$work"
 sudo chmod 444 "$work/bridge.json" "$work/cert.pem"
 sudo chown 65532:65532 "$work/token" "$work/key.pem"
 sudo chmod 600 "$work/token" "$work/key.pem"
+phase=bridge-start
 docker run -d --name "$name" --network none --read-only --cap-drop ALL \
     --security-opt no-new-privileges:true --mount "type=bind,src=$work,dst=/config,readonly" \
     flightwall-bridge:ci >/dev/null
@@ -68,14 +71,18 @@ if sys.argv[1] == 'message':
 print(status['epoch'])
 PY
 }
+phase=bridge-message
 first=$(check message)
+phase=bridge-stop
 docker stop --time 20 "$name" >/dev/null
 test "$(docker inspect --format '{{.State.ExitCode}}' "$name")" = 0
+phase=bridge-restart
 docker start "$name" >/dev/null
 second=$(check idle)
 test "$first" != "$second"
 echo 'Container bridge TLS, unprivileged message rendering, shutdown and fresh idle epoch: PASS'
 
+phase=kernel-ownership
 docker run --rm --network none --read-only --cap-drop ALL --cap-add NET_ADMIN \
     --security-opt no-new-privileges:true --tmpfs /state:rw,nosuid,nodev,noexec,mode=0700 \
     --mount "type=bind,src=$PWD/bridge/tests/namespace/check_service.py,dst=/check.py,readonly" \
