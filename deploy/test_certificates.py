@@ -55,7 +55,7 @@ class CertificateTests(unittest.TestCase):
     def handshake(self, trusted_ca):
         """Actual verified TLS session, no network or vendor data."""
         server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        server.load_cert_chain(certs.cert_path(self.root), self.root / 'bridge/key.pem')
+        server.load_cert_chain(certs.cert_path(self.root), self.root / 'bridge/tls/key.pem')
         client = ssl.create_default_context(cafile=str(trusted_ca))
         # SSLObject/MemoryBIO executes the real TLS handshake and
         # certificate/hostname verification without even a loopback listener.
@@ -98,11 +98,11 @@ class CertificateTests(unittest.TestCase):
         new = self.snapshot()
         self.assertEqual(self.snapshot(backup), old)
         self.assertEqual({k: v for k, v in new.items() if k not in
-                          {'bridge/cert.pem', 'bridge/key.pem'}},
+                          {'bridge/tls/cert.pem', 'bridge/tls/key.pem'}},
                          {k: v for k, v in old.items() if k not in
-                          {'bridge/cert.pem', 'bridge/key.pem'}})
-        self.assertNotEqual(old['bridge/key.pem'], new['bridge/key.pem'])
-        self.assertNotEqual(old['bridge/cert.pem'], new['bridge/cert.pem'])
+                          {'bridge/tls/cert.pem', 'bridge/tls/key.pem'}})
+        self.assertNotEqual(old['bridge/tls/key.pem'], new['bridge/tls/key.pem'])
+        self.assertNotEqual(old['bridge/tls/cert.pem'], new['bridge/tls/cert.pem'])
         self.verify_trust(backup / 'pki/ca.pem', True)
         self.handshake(backup / 'pki/ca.pem')
         recovery = self.run_maintenance('rollback', source=backup)
@@ -144,10 +144,11 @@ class CertificateTests(unittest.TestCase):
                       '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0',
                       '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-out', ca)
         ca.chmod(0o444)
-        routing_ca = self.root / 'routing/ca.pem'
-        routing_ca.chmod(0o600)
-        routing_ca.write_bytes(ca.read_bytes())
-        routing_ca.chmod(0o444)
+        for name in ('routing/ca.pem', 'bridge/ca.pem'):
+            copied_ca = self.root / name
+            copied_ca.chmod(0o600)
+            copied_ca.write_bytes(ca.read_bytes())
+            copied_ca.chmod(0o444)
         before = self.snapshot()
         self.assertEqual(certs.status(self.root), 0)
         self.assertIn('CA rotation due: YES', self.output.getvalue())
@@ -165,7 +166,7 @@ class CertificateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=self.base) as tmp:
             scratch = Path(tmp)
             csr = scratch / 'server.csr'
-            stage.openssl('req', '-new', '-key', self.root / 'bridge/key.pem',
+            stage.openssl('req', '-new', '-key', self.root / 'bridge/tls/key.pem',
                           '-subj', '/CN=FlightWall Local Bridge', '-out', csr)
             (scratch / 'index').touch()
             (scratch / 'serial').write_text('01\n')
@@ -239,11 +240,11 @@ subjectAltName=IP:{self.network['control']}
         old = self.snapshot()
         backup = self.run_maintenance('renew', force=True)
         current = self.snapshot()
-        key = self.root / 'bridge/key.pem'
-        key.write_bytes(old['bridge/key.pem'])
+        key = self.root / 'bridge/tls/key.pem'
+        key.write_bytes(old['bridge/tls/key.pem'])
         with self.assertRaisesRegex(ValueError, 'mismatch'):
             self.run_maintenance('renew', force=True)
-        key.write_bytes(current['bridge/key.pem'])
+        key.write_bytes(current['bridge/tls/key.pem'])
         with self.assertRaisesRegex(ValueError, 'sibling'):
             self.run_maintenance('rollback', source=self.root)
         original_token = (backup / 'bridge/token').read_bytes()
@@ -277,7 +278,7 @@ subjectAltName=IP:{self.network['control']}
         self.assertEqual(self.snapshot(), old)
         candidates = [p for p in self.base.iterdir() if p != self.root]
         self.assertEqual(len(candidates), 1)
-        self.assertNotEqual(self.snapshot(candidates[0])['bridge/key.pem'], old['bridge/key.pem'])
+        self.assertNotEqual(self.snapshot(candidates[0])['bridge/tls/key.pem'], old['bridge/tls/key.pem'])
 
     def test_post_exchange_failure_keeps_previous_generation(self):
         old = self.snapshot()
@@ -295,7 +296,7 @@ subjectAltName=IP:{self.network['control']}
         candidates = [p for p in self.base.iterdir() if p != self.root]
         self.assertEqual(len(candidates), 1)
         self.assertEqual(self.snapshot(candidates[0]), old)
-        self.assertNotEqual(self.snapshot()['bridge/key.pem'], old['bridge/key.pem'])
+        self.assertNotEqual(self.snapshot()['bridge/tls/key.pem'], old['bridge/tls/key.pem'])
         self.assertEqual(certs.status(self.root), 0)
 
 

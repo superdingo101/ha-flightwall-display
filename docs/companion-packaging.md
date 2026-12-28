@@ -48,8 +48,9 @@ existing laboratory installation. Its layout is:
 | --- | --- | --- | --- |
 | bridge/ | root | 0755 | bridge, read-only |
 | bridge/bridge.json | root | 0444 | bridge |
-| bridge/cert.pem | root | 0444 | bridge |
-| bridge/key.pem, bridge/token | 65532 | 0600 | bridge |
+| bridge/tls/ | root | 0755 | bridge |
+| bridge/tls/cert.pem, bridge/ca.pem | root | 0444 | bridge |
+| bridge/tls/key.pem, bridge/token | 65532 | 0600 | bridge |
 | routing/ | root | 0700 | routing, read-only |
 | routing/routing.json, routing/token | root | 0600 | routing |
 | routing/ca.pem | root | 0444 | routing |
@@ -169,14 +170,87 @@ Status is read-only, including while services run. It prints public
 fingerprints, validity dates, a 30-day leaf renewal indicator and a CA rotation
 indicator (366 days remaining is the conservative cutoff for signing a new
 365-day leaf). An expired chain returns a nonzero status. Inspect status
-regularly and schedule maintenance before expiry; there is no automated
-certificate renewal timer or unattended CA rotation in this increment.
+regularly and monitor the HA TLS diagnostics. Daily automated leaf renewal
+is described below; CA rotation is intentionally never unattended.
 The initial five-year CA and one-year leaf are locally generated; the
 gateway clock must be correct.
 
-### Renewal, CA rotation and recovery
+### Automatic leaf renewal (after activation)
 
-Before **any** mutation, arrange a maintenance window and use the forthcoming
+The standard layout includes a root-owned `bridge/tls/` directory mounted
+through its **parent** `bridge/`, not a single-file mount. Both files are
+replaced together by a same-filesystem atomic directory exchange. The CA's
+public certificate is also available to the unprivileged bridge; the signing
+key is never mounted. Each new TLS handshake uses the last fully validated
+generation, including numeric IP clients. The bridge validates a candidate
+with a real in-memory TLS handshake against the local CA and enrolled IP
+before replacing its SSL context; invalid material leaves the existing
+context usable. Existing TLS connections and in-memory message state survive.
+
+After the **separately approved** standard Compose activation, the reviewed
+release's host installation command is:
+
+```sh
+sudo python3 deploy/install_renewal.py
+```
+
+This installs only root-owned maintenance tools and the systemd service/timer,
+then enables a daily check with a randomized delay of up to 30 minutes.
+It requires authenticated HTTPS from the already-running standard bridge.
+It does not start or stop containers, alter routing, or enable the companion.
+The forthcoming standard activation lifecycle should call this as its final
+successful step; stage-only installation never enables the timer. No local
+image build, ACME account, public DNS, or additional container is required.
+
+Routine checks are no-ops until the one-year leaf has 30 days or less
+remaining. Before changing anything, the host helper verifies the existing
+leaf, CA, scope and authenticated bridge status. It prepares a complete new
+leaf/key in a private sibling, verifies the new certificate and key pairing,
+and exchanges only the TLS subdirectory. An independent fresh authenticated
+HTTPS connection must present the exact new leaf and unchanged bridge epoch.
+If verification fails, the previous pair is restored and reverified. The
+helper never sends a display action or diverts traffic. A stopped or
+unreachable companion is not started by the timer; a due check fails safely
+until it is available. An already expired leaf needs offline repair.
+
+Inspect the timer or request a deliberate early renewal (only on an activated
+and reviewed installation):
+
+```sh
+sudo systemctl list-timers flightwall-certificate-renewal.timer
+sudo journalctl -u flightwall-certificate-renewal.service -n 30 --no-pager
+sudo /usr/bin/python3 -B -E -s /usr/local/lib/flightwall-display/renewal.py --force
+```
+
+HA exposes server-certificate and CA expiration timestamps and a TLS health
+diagnostic (healthy, renewal due, CA rotation due or reload failed) for a
+reload-capable bridge. They describe the currently loaded credentials, not
+proof that the host timer is enabled. A disconnected bridge is unavailable.
+An earlier lab bridge without TLS diagnostics still works. The revised
+stage layout is pre-release; earlier staged draft layouts are not accepted
+by these tools. Original lab enrollment migration remains supported.
+
+An interrupted renewal can leave a private sibling named
+`<root>.leaf-renewal-pending`. On the next run the helper verifies the active
+leaf against the running service before retiring the pending generation.
+If the active pair cannot be verified but the retained leaf is actually
+being served, it can restore the retained pair. If neither can be verified,
+retain both and investigate; do not delete or publish the recovery files.
+For administrative offline maintenance/disable, first disable the timer and
+wait for any in-progress check to finish:
+
+```sh
+sudo systemctl disable --now flightwall-certificate-renewal.timer
+sudo systemctl status flightwall-certificate-renewal.service
+```
+
+The online helper and offline tools share a host certificate-maintenance
+lock. Administrators must serialize other lifecycle and filesystem changes.
+No automated CA replacement or HA trust change is performed.
+
+### Offline renewal, CA rotation and recovery
+
+Before **offline** mutation, arrange a maintenance window and use the forthcoming
 reviewed lifecycle/disable command to remove the companion Compose
 containers (including stopped containers) and verify native routing is
 restored. Do not manually start the containers or any lab runner during the
@@ -243,7 +317,7 @@ Both retained and active directories contain private keys and enrollment
 credentials. Keep them root-private, outside all runtime mounts, and include
 them only in appropriately protected backups. Once an actual restart and HA
 trust check succeed, securely retire unneeded recovery generations under
-the owner's backup policy. No automatic credential deletion, CA re-trust or
+the owner's backup policy. No automatic deletion of offline recovery snapshots, CA re-trust or
 container restart is performed. The supported activation/rollback lifecycle
 and on-device maintenance acceptance remain outstanding.
 

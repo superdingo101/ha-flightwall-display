@@ -16,6 +16,7 @@ import sys
 from aiohttp import web
 
 from .server import Enrollment, make_apps
+from .tls import ReloadableTLS
 
 LOCAL_NETWORKS = tuple(
     ipaddress.IPv4Network(net)
@@ -65,7 +66,7 @@ def load_config(path: Path, *, service=False):
         with path.open(encoding="utf-8") as file:
             config = json.loads(file.read(8193))
     required = {"display_id", "label", "device_source", "token_file", "control_bind", "control_port", "device_bind", "device_port"}
-    if type(config) is not dict or not required <= config.keys() or config.keys() - required - {"tls_cert", "tls_key"}:
+    if type(config) is not dict or not required <= config.keys() or config.keys() - required - {"tls_cert", "tls_key", "tls_ca"}:
         raise ValueError("invalid config keys")
     control = local_address(config["control_bind"])
     device = local_address(config["device_bind"])
@@ -83,7 +84,14 @@ def load_config(path: Path, *, service=False):
     if bool(cert) != bool(key) or ((service or not control.is_loopback) and not cert):
         raise ValueError("non-loopback control requires TLS certificate and key")
     context = None
-    if cert:
+    ca = config.get("tls_ca")
+    if "tls_ca" in config:
+        if (not service or type(ca) is not str or not ca or
+                cert != "/config/tls/cert.pem" or key != "/config/tls/key.pem" or
+                ca != "/config/ca.pem"):
+            raise ValueError("invalid reloadable TLS configuration")
+        context = ReloadableTLS(Path(cert).parent, Path(ca), str(control))
+    elif cert:
         if service:
             for name, owner, forbidden in ((cert, 0, 0o022), (key, os.getuid(), 0o077)):
                 info = Path(name).lstat()
@@ -98,7 +106,7 @@ def load_config(path: Path, *, service=False):
 
 async def run(settings, duration):
     enrollment, control_host, control_port, device_host, device_port, tls = settings
-    control, data = make_apps(enrollment)
+    control, data = make_apps(enrollment, tls_status=tls.status if isinstance(tls, ReloadableTLS) else None)
     runners = [
         web.AppRunner(
             app, access_log=None, keepalive_timeout=15, auto_decompress=False,
@@ -113,7 +121,7 @@ async def run(settings, duration):
     try:
         for runner in runners:
             await runner.setup()
-        await web.TCPSite(runners[0], control_host, control_port, ssl_context=tls).start()
+        await web.TCPSite(runners[0], control_host, control_port, ssl_context=tls.listener if isinstance(tls, ReloadableTLS) else tls).start()
         await web.TCPSite(runners[1], device_host, device_port).start()
         print("FlightWall service listeners ready" if duration is None else
               "FlightWall lab listeners ready; network configuration unchanged", flush=True)

@@ -230,3 +230,17 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         assert await hass.config_entries.async_unload(entry.entry_id)
     finally:
         await server.close()
+
+@pytest.mark.parametrize("tls", [
+    None, {"reload_ok": 1, "leaf_expires_at": 1800000000, "ca_expires_at": 1900000000},
+    {"reload_ok": True, "leaf_expires_at": True, "ca_expires_at": 1900000000},
+    {"reload_ok": True, "leaf_expires_at": 1800000000},
+    {"reload_ok": True, "leaf_expires_at": -1, "ca_expires_at": 1900000000},
+])
+async def test_reject_malformed_tls_diagnostics(tls):
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    control, _ = make_apps(enrollment, tls_status=lambda: tls)
+    async with TestServer(control) as server, aiohttp.ClientSession() as session:
+        client = BridgeClient(session, str(server.make_url("/")), TOKEN)
+        with pytest.raises(BridgeIncompatible):
+            await client.status(enrollment.display_id)

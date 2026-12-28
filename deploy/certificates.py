@@ -27,22 +27,23 @@ ROOT_UID = 0
 BRIDGE_UID = stage.BRIDGE_UID
 DAY = 86400
 TLS = frozenset(('pki/ca.key', 'pki/ca.pem', 'routing/ca.pem',
-                 'bridge/key.pem', 'bridge/cert.pem'))
-DIRECTORIES = {'': 0o700, 'bridge': 0o755, 'routing': 0o700,
+                 'bridge/tls/key.pem', 'bridge/tls/cert.pem', 'bridge/ca.pem'))
+DIRECTORIES = {'': 0o700, 'bridge': 0o755, 'bridge/tls': 0o755, 'routing': 0o700,
                'pki': 0o700, 'state': 0o700}
 # Exact supported layout. Do not follow links, copy unrelated files or
 # silently replace an installation that is not from the standard installer.
 FILES = {
     '.env': (0o600, False, 1024), 'compose.yaml': (0o444, False, 32768),
     'bridge/bridge.json': (0o444, False, 8192),
-    'bridge/token': (0o600, True, 256), 'bridge/key.pem': (0o600, True, 32768),
-    'bridge/cert.pem': (0o444, False, 32768),
+    'bridge/token': (0o600, True, 256), 'bridge/tls/key.pem': (0o600, True, 32768),
+    'bridge/tls/cert.pem': (0o444, False, 32768), 'bridge/ca.pem': (0o444, False, 32768),
     'routing/routing.json': (0o600, False, 8192),
     'routing/token': (0o600, False, 256), 'routing/ca.pem': (0o444, False, 32768),
     'pki/ca.key': (0o600, False, 32768), 'pki/ca.pem': (0o444, False, 32768),
 }
 OPTIONAL = {'state/owner-id': (0o600, False, 32)}
 GUARD = '\0flightwall-routing-controller-v1'
+CERT_GUARD = '\0flightwall-certificate-maintenance-v1'
 RECOVERY_PREFIX = '.tls-recovery-'
 
 
@@ -111,14 +112,14 @@ def read_snapshot(path, active_root):
     require(b == dict(display_id=display_id, label=label, device_source=network['device'],
                       device_bind=network['listener'], control_bind=network['control'],
                       device_port=network['device_port'], control_port=network['control_port'],
-                      token_file='/config/token', tls_cert='/config/cert.pem',
-                      tls_key='/config/key.pem'), 'unexpected bridge configuration')
-    require(data['routing/ca.pem'] == data['pki/ca.pem'], 'CA copies differ')
+                      token_file='/config/token', tls_cert='/config/tls/cert.pem',
+                      tls_key='/config/tls/key.pem', tls_ca='/config/ca.pem'), 'unexpected bridge configuration')
+    require(data['routing/ca.pem'] == data['pki/ca.pem'] == data['bridge/ca.pem'], 'CA copies differ')
     return data, network
 
 
 def cert_path(path):
-    return path / 'bridge/cert.pem'
+    return path / 'bridge/tls/cert.pem'
 
 
 def ca_path(path):
@@ -141,7 +142,7 @@ def verify_pki(path, network, *, check_time):
     stage.openssl('verify', *no_time, '-check_ss_sig', '-CAfile', ca, ca)
     stage.openssl('verify', *no_time, '-purpose', 'sslserver', '-verify_ip',
                   network['control'], '-CAfile', ca, cert)
-    for public, private in ((ca, path / 'pki/ca.key'), (cert, path / 'bridge/key.pem')):
+    for public, private in ((ca, path / 'pki/ca.key'), (cert, path / 'bridge/tls/key.pem')):
         require(stage.openssl('x509', '-in', public, '-pubkey', '-noout') ==
                 stage.openssl('pkey', '-in', private, '-passin', 'pass:', '-pubout'),
                 'certificate/private key mismatch')
@@ -179,6 +180,13 @@ def exchange(left, right):
     if fn(-100, os.fsencode(left), -100, os.fsencode(right), 2) != 0:
         errno = ctypes.get_errno()
         raise OSError(errno, 'atomic directory exchange failed')
+
+
+@contextmanager
+def certificate_guard():
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as guard:
+        guard.bind(CERT_GUARD)
+        yield
 
 
 @contextmanager
@@ -252,7 +260,7 @@ def recovery_material(root, source, data, network):
 def maintain(root, action, *, source=None, force=False, confirm_ca=False):
     require(action in ('renew', 'rotate-ca', 'rollback'), 'invalid maintenance action')
     safe_path(root)
-    with maintenance_guard():
+    with certificate_guard(), maintenance_guard():
         data, network = read_snapshot(root, root)
         verify_pki(root, network, check_time=False)
         offline_preflight(root, network)
@@ -277,15 +285,16 @@ def maintain(root, action, *, source=None, force=False, confirm_ca=False):
         try:
             material = {name: value for name, value in data.items()
                         if action == 'rollback' or name not in
-                        (TLS if action == 'rotate-ca' else {'bridge/key.pem', 'bridge/cert.pem'})}
+                        (TLS if action == 'rotate-ca' else {'bridge/tls/key.pem', 'bridge/tls/cert.pem'})}
             material.update(replacement)
             copy_generation(candidate, material)
             if action == 'rotate-ca':
                 stage.generate_ca(candidate / 'pki')
                 stage.write(candidate / 'routing/ca.pem', ca_path(candidate).read_bytes(), 0o444)
+                stage.write(candidate / 'bridge/ca.pem', ca_path(candidate).read_bytes(), 0o444)
             if action != 'rollback':
-                stage.generate_leaf(candidate / 'pki', candidate / 'bridge', network['control'])
-                os.chown(candidate / 'bridge/key.pem', BRIDGE_UID, BRIDGE_UID)
+                stage.generate_leaf(candidate / 'pki', candidate / 'bridge/tls', network['control'])
+                os.chown(candidate / 'bridge/tls/key.pem', BRIDGE_UID, BRIDGE_UID)
             new, _ = read_snapshot(candidate, root)
             require(all(new[n] == value for n, value in data.items() if n not in TLS),
                     'non-TLS configuration changed')

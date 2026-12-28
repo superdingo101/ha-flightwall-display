@@ -23,6 +23,7 @@ TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43,128}")
 SETTINGS = web.AppKey("settings", object)
 STATE = web.AppKey("state", DisplayState)
 ACTIVE = web.AppKey("active", list)
+TLS_STATUS = web.AppKey("tls_status", object)
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,7 @@ async def _status(request: web.Request) -> web.Response:
     return web.json_response({
         **request.app[SETTINGS].descriptor(),
         **request.app[STATE].status(),
+        **({"tls": request.app[TLS_STATUS]()} if request.app.get(TLS_STATUS) else {}),
     })
 
 
@@ -207,7 +209,7 @@ async def _discard_expired(app: web.Application):
             pass
 
 
-def make_apps(enrollment: Enrollment, state: DisplayState | None = None):
+def make_apps(enrollment: Enrollment, state: DisplayState | None = None, *, tls_status=None):
     """Create distinct apps with shared bounded state; never create a route."""
     state = state if state is not None else DisplayState()
     control = web.Application(middlewares=[_bounded, _authorize], client_max_size=CONTROL_LIMIT)
@@ -216,6 +218,8 @@ def make_apps(enrollment: Enrollment, state: DisplayState | None = None):
         app[SETTINGS] = enrollment
         app[STATE] = state
         app[ACTIVE] = [0]
+    if tls_status is not None:
+        control[TLS_STATUS] = tls_status
     control.cleanup_ctx.append(_discard_expired)
     control.router.add_get("/v1/health", _health, allow_head=False)
     control.router.add_get("/v1/displays", _displays, allow_head=False)

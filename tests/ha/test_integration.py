@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from uuid import uuid4
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import msgpack
@@ -304,3 +305,31 @@ async def test_action_rejects_unsupported_input_before_mutation(hass, local_brid
         }, blocking=True)
     assert local_bridge[0].revision == 0
     assert await poll(local_bridge[4]) == {"v": 1, "f": []}
+
+async def test_tls_diagnostics(hass, local_bridge):
+    state, _, enrollment, endpoint, device = local_bridge
+    now = int(datetime.now(timezone.utc).timestamp())
+    metadata = {"leaf_expires_at": now + 60 * 86400,
+                "ca_expires_at": now + 500 * 86400, "reload_ok": True}
+    control, _ = make_apps(enrollment, state, tls_status=lambda: dict(metadata))
+    async with TestClient(TestServer(control)) as ctrl:
+        bridge = state, None, enrollment, str(ctrl.make_url("/")).rstrip("/"), device
+        entry = await setup_entry(hass, bridge)
+        registry = er.async_get(hass)
+        def entity(key):
+            return registry.async_get_entity_id("sensor", DOMAIN, f"{enrollment.display_id}_{key}")
+        leaf_id, ca_id, health_id = map(entity, ("leaf_expires_at", "ca_expires_at", "tls_health"))
+        assert all((leaf_id, ca_id, health_id))
+        assert datetime.fromisoformat(hass.states.get(leaf_id).state).timestamp() == metadata["leaf_expires_at"]
+        assert datetime.fromisoformat(hass.states.get(ca_id).state).timestamp() == metadata["ca_expires_at"]
+        assert hass.states.get(health_id).state == "healthy"
+        for changes, expected in (
+            ({"leaf_expires_at": now + 10 * 86400}, "renewal_due"),
+            ({"ca_expires_at": now + 350 * 86400}, "ca_rotation_due"),
+            ({"reload_ok": False}, "reload_failed"),
+        ):
+            metadata.update(changes)
+            await entry.runtime_data.async_refresh()
+            await hass.async_block_till_done()
+            assert hass.states.get(health_id).state == expected
+        assert await hass.config_entries.async_unload(entry.entry_id)

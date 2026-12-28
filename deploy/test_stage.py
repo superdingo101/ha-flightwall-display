@@ -52,27 +52,30 @@ class StageTests(unittest.TestCase):
         self.assertEqual(routing['display_id'], identity[0])
         self.assertEqual(routing['api_hostname'], stage.API_HOST)
         self.assertNotIn('destinations', routing)
-        self.assertEqual(bridge['tls_cert'], '/config/cert.pem')
-        self.assertEqual(bridge['tls_key'], '/config/key.pem')
+        self.assertEqual(bridge['tls_cert'], '/config/tls/cert.pem')
+        self.assertEqual(bridge['tls_key'], '/config/tls/key.pem')
+        self.assertEqual(bridge['tls_ca'], '/config/ca.pem')
         self.assertEqual(routing['ca_file'], '/config/ca.pem')
         self.assertEqual((root / 'compose.yaml').read_bytes(), self.compose)
         self.assertEqual((root / '.env').read_text(), f'FLIGHTWALL_VERSION=v0.1.0-rc.1\nFLIGHTWALL_ROOT={root}\n')
         self.assertEqual(list((root / 'state').iterdir()), [])
         self.assertEqual(sorted(p.name for p in (root / 'pki').iterdir()), ['ca.key', 'ca.pem'])
-        self.assertEqual({p.name for p in (root / 'bridge').iterdir()}, {'token', 'cert.pem', 'key.pem', 'bridge.json'})
+        self.assertEqual({p.name for p in (root / 'bridge').iterdir()}, {'token', 'tls', 'ca.pem', 'bridge.json'})
+        self.assertEqual({p.name for p in (root / 'bridge/tls').iterdir()}, {'cert.pem', 'key.pem'})
         self.assertEqual({p.name for p in (root / 'routing').iterdir()}, {'ca.pem', 'token', 'routing.json'})
-        for name, mode in {'':0o700, 'bridge':0o755, 'routing':0o700, 'state':0o700, 'pki':0o700,
-                           'bridge/token':0o600, 'bridge/key.pem':0o600, 'routing/token':0o600,
-                           'pki/ca.key':0o600, 'pki/ca.pem':0o444, 'bridge/cert.pem':0o444,
-                           'bridge/bridge.json':0o444, 'routing/routing.json':0o600, 'routing/ca.pem':0o444}.items():
+        for name, mode in {'':0o700, 'bridge':0o755, 'bridge/tls':0o755, 'routing':0o700, 'state':0o700, 'pki':0o700,
+                           'bridge/token':0o600, 'bridge/tls/key.pem':0o600, 'routing/token':0o600,
+                           'pki/ca.key':0o600, 'pki/ca.pem':0o444, 'bridge/tls/cert.pem':0o444,
+                           'bridge/ca.pem':0o444, 'bridge/bridge.json':0o444, 'routing/routing.json':0o600, 'routing/ca.pem':0o444}.items():
             p = root / name
             self.assertEqual(stat.S_IMODE(p.stat().st_mode), mode, name)
             if real_root:
-                owner = stage.BRIDGE_UID if name in ('bridge/token', 'bridge/key.pem') else 0
+                owner = stage.BRIDGE_UID if name in ('bridge/token', 'bridge/tls/key.pem') else 0
                 self.assertEqual(p.stat().st_uid, owner, name)
         ca = root / 'routing/ca.pem'
-        leaf = root / 'bridge/cert.pem'
+        leaf = root / 'bridge/tls/cert.pem'
         self.assertEqual(ca.read_bytes(), (root / 'pki/ca.pem').read_bytes())
+        self.assertEqual(ca.read_bytes(), (root / 'bridge/ca.pem').read_bytes())
         def verify(ip):
             return subprocess.run(['openssl', 'verify', '-purpose', 'sslserver', '-verify_ip', ip, '-CAfile', str(ca), str(leaf)], capture_output=True).returncode
         self.assertEqual(verify(self.network['control']), 0)

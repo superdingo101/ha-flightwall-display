@@ -171,11 +171,12 @@ def generate_ca(pki):
     ca_cert.chmod(0o444)
 
 
-def generate_leaf(pki, bridge, control):
+def generate_leaf(pki, bridge, control, *, work=None):
     control = private_ip(control)
     ca_key, ca_cert = pki / 'ca.key', pki / 'ca.pem'
-    key, cert, csr = bridge / 'key.pem', bridge / 'cert.pem', pki / 'server.csr'
-    ext = pki / 'server.ext'
+    work = pki if work is None else work
+    key, cert, csr = bridge / 'key.pem', bridge / 'cert.pem', work / 'server.csr'
+    ext = work / 'server.ext'
     # A full 365-day leaf must not outlive the signing CA. Allow one day
     # of margin for generation time and clock differences.
     openssl('x509', '-in', ca_cert, '-noout', '-checkend', str(366 * 86400))
@@ -193,7 +194,8 @@ def generate_leaf(pki, bridge, control):
 
 def generate_pki(pki, bridge, routing, control):
     generate_ca(pki)
-    generate_leaf(pki, bridge, control)
+    generate_leaf(pki, bridge / 'tls', control)
+    write(bridge / 'ca.pem', (pki / 'ca.pem').read_bytes(), 0o444)
     write(routing / 'ca.pem', (pki / 'ca.pem').read_bytes(), 0o444)
 
 
@@ -224,7 +226,7 @@ def stage(root, network, identity, version, compose, *, chown=os.chown):
     # Atomic exclusive directory creation; never delete an existing root.
     root.mkdir(mode=0o700)
     try:
-        for name, mode in [('bridge', 0o755), ('routing', 0o700), ('state', 0o700), ('pki', 0o700)]:
+        for name, mode in [('bridge', 0o755), ('bridge/tls', 0o755), ('routing', 0o700), ('state', 0o700), ('pki', 0o700)]:
             p = root / name
             p.mkdir(mode=mode)
             p.chmod(mode)
@@ -233,16 +235,16 @@ def stage(root, network, identity, version, compose, *, chown=os.chown):
         write(b / 'token', (token + '\n').encode(), 0o600)
         write(r / 'token', (token + '\n').encode(), 0o600)
         chown(b / 'token', BRIDGE_UID, BRIDGE_UID)
-        chown(b / 'key.pem', BRIDGE_UID, BRIDGE_UID)
+        chown(b / 'tls/key.pem', BRIDGE_UID, BRIDGE_UID)
         write_json(b / 'bridge.json', dict(display_id=display_id, label=label, device_source=network['device'],
                    device_bind=network['listener'], control_bind=network['control'], device_port=network['device_port'],
-                   control_port=network['control_port'], token_file='/config/token', tls_cert='/config/cert.pem', tls_key='/config/key.pem'), 0o444)
+                   control_port=network['control_port'], token_file='/config/token', tls_cert='/config/tls/cert.pem', tls_key='/config/tls/key.pem', tls_ca='/config/ca.pem'), 0o444)
         write_json(r / 'routing.json', dict(**network, display_id=display_id, api_hostname=API_HOST,
                    ca_file='/config/ca.pem', token_file='/config/token'), 0o600)
         write(root / 'compose.yaml', compose, 0o444)
         write(root / '.env', f'FLIGHTWALL_VERSION={version}\nFLIGHTWALL_ROOT={root}\n'.encode(), 0o600)
         # Persist directory metadata. No old files were edited; no activation.
-        for path in [b, r, root / 'pki', root / 'state', root, root.parent]:
+        for path in [b / 'tls', b, r, root / 'pki', root / 'state', root, root.parent]:
             fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 os.fsync(fd)

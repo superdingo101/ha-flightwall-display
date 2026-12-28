@@ -241,6 +241,13 @@ class BridgeClient:
             or type(result.get("device_online")) is not bool
         ):
             raise BridgeIncompatible("Invalid bridge status")
+        tls = result.get("tls")
+        if "tls" in result and (
+            type(tls) is not dict or type(tls.get("reload_ok")) is not bool
+            or any(type(tls.get(key)) is not int or not 0 < tls[key] <= 253402300799
+                   for key in ("leaf_expires_at", "ca_expires_at"))
+        ):
+            raise BridgeIncompatible("Invalid bridge TLS diagnostics")
         return result
 
     async def _mutate(self, display_id, method, fields):

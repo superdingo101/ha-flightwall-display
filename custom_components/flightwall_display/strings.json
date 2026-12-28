@@ -47,6 +47,17 @@
       }
     },
     "sensor": {
+      "leaf_expires_at": {"name": "Server certificate expires"},
+      "ca_expires_at": {"name": "Local CA expires"},
+      "tls_health": {
+        "name": "TLS health",
+        "state": {
+          "healthy": "Healthy",
+          "renewal_due": "Renewal due",
+          "ca_rotation_due": "CA rotation due",
+          "reload_failed": "Reload failed"
+        }
+      },
       "desired_state": {
         "name": "Desired local state",
         "state": {
