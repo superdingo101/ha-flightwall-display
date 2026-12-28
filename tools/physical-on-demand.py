@@ -766,6 +766,186 @@ def bridge_crash_test(c, ca, token, table, target, unit):
     say("Recovery verified before controller cleanup and before original message expiry.")
 
 
+CONTROLLER_CRASH_PROPERTIES = (
+    "ActiveState", "SubState", "MainPID", "ControlPID", "ExecMainPID",
+    "ExecMainStartTimestampMonotonic", "ExecMainCode", "ExecMainStatus",
+    "Result", "Restart", "NRestarts", "KillMode", "ExecStop", "ExecStopPost",
+)
+
+
+def controller_crash_state(unit):
+    args = [arg for key in CONTROLLER_CRASH_PROPERTIES for arg in ("-p", key)]
+    lines = cmd("systemctl", "show", "--all", *args, unit, timeout=3).stdout.splitlines()
+    values = dict(line.split("=", 1) for line in lines if "=" in line)
+    require(values.keys() == set(CONTROLLER_CRASH_PROPERTIES),
+            "controller process metadata unavailable")
+    return values
+
+
+def controller_crash_policy(state):
+    return (state["Restart"] == "no" and state["NRestarts"] == "0"
+            and state["KillMode"] == "control-group"
+            and not state["ExecStop"] and not state["ExecStopPost"])
+
+
+def controller_crash_alive(state):
+    return (controller_crash_policy(state) and state["ActiveState"] == "active"
+            and state["SubState"] == "running" and state["ControlPID"] == "0"
+            and state["MainPID"].isdecimal() and int(state["MainPID"]) > 0
+            and state["MainPID"] == state["ExecMainPID"]
+            and state["ExecMainStartTimestampMonotonic"].isdecimal()
+            and int(state["ExecMainStartTimestampMonotonic"]) > 0)
+
+
+def controller_crash_killed(state, initial):
+    # systemd records CLD_KILLED (2) with signal status SIGKILL (9).
+    return (controller_crash_policy(state)
+            and state["ActiveState"] == "failed" and state["SubState"] == "failed"
+            and state["Result"] == "signal"
+            and state["MainPID"] == state["ControlPID"] == "0"
+            and state["ExecMainCode"] == "2" and state["ExecMainStatus"] == "9"
+            and state["ExecMainPID"] == initial["ExecMainPID"]
+            and state["ExecMainStartTimestampMonotonic"] ==
+                initial["ExecMainStartTimestampMonotonic"])
+
+
+def wait_controller_killed(unit, initial):
+    deadline = time.monotonic() + 3
+    while True:
+        state = controller_crash_state(unit)
+        if controller_crash_killed(state, initial):
+            return
+        require(time.monotonic() < deadline, "controller SIGKILL not verified")
+        time.sleep(0.1)
+
+
+def rehearse_controller_crash(ident):
+    # Prove the actual gateway systemd behavior on an inert, time-limited
+    # service before any bridge is started or routing table is created.
+    require(re.fullmatch(r"[0-9a-f]{16}", ident), "invalid rehearsal scope")
+    unit = "flightwall-crash-rehearsal-" + ident
+    cmd("systemd-run", "--unit", unit, "--property", "Type=exec",
+        "--property", "RuntimeMaxSec=20s", "--property", "Restart=no",
+        "--property", "KillMode=control-group", "/usr/bin/sleep", "20")
+    try:
+        initial = controller_crash_state(unit)
+        require(controller_crash_alive(initial), "inert controller rehearsal not active")
+        cmd("systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", unit, timeout=3)
+        wait_controller_killed(unit, initial)
+    finally:
+        cmd("systemctl", "stop", unit, check=False, timeout=10)
+        state = cmd("systemctl", "show", "-p", "ActiveState", "--value", unit,
+                    check=False).stdout.strip()
+        require(state in ("inactive", "failed"), "inert rehearsal stop not verified")
+        cmd("systemctl", "reset-failed", unit, check=False, timeout=3)
+    say("Inert systemd SIGKILL and no-cleanup-hook rehearsal: PASS")
+
+
+def rollback_timer_guard(unit):
+    require(cmd("systemctl", "is-active", unit + "-rollback.timer",
+                check=False, timeout=3).returncode == 0,
+            "independent rollback timer not active")
+
+
+def controller_crash_bridge_guard(c, ca, token, unit, container_id, receipt):
+    require(bridge_process_state(unit) == (container_id, "true", "0", "0"),
+            "temporary bridge stopped or restarted")
+    status = bridge_request(c, ca, token)
+    require(status.get("desired_state") == "message"
+            and status.get("epoch") == receipt["epoch"]
+            and status.get("revision") == receipt["revision"]
+            and status.get("last_served_revision") == receipt["revision"]
+            and status.get("remaining_seconds", 0) > 0,
+            "original message no longer active on live bridge")
+
+
+def controller_crash_test(c, ca, token, table, target, unit):
+    say("=== CONTROLLER CRASH RECOVERY; DO NOT RUN THE HA SCRIPT ===")
+    require(re.fullmatch(r"flightwall-on-demand-[0-9a-f]{16}", unit)
+            and unit != OLD and table == "flightwall_lab_" + unit.rsplit("-", 1)[1],
+            "unexpected temporary controller scope")
+    rollback_timer_guard(unit)
+    initial = controller_crash_state(unit)
+    require(controller_crash_alive(initial),
+            "controller must be running without restart or stop hooks")
+    container_id, running, exit_code, restarts = bridge_process_state(unit)
+    require((running, exit_code, restarts) == ("true", "0", "0"),
+            "temporary bridge is not freshly running")
+    status = bridge_request(c, ca, token)
+    require(all(observe_native(c, ca, token, table, target, "BASELINE", status)),
+            "healthy native baseline not established; no message sent")
+    status = idle_status(c, ca, token, status)
+    check_resolved_scope(target)
+    active, before = observations(table)
+    require(not active, "unexpected diversion before crash-test message")
+    started = time.monotonic()
+    receipt = mutate(c, ca, token, status, "PUT", line1="CONTROLLER CRASH",
+                     line2="AUTO RESTORE", ttl_seconds=BRIDGE_CRASH_TTL)
+    wait_served(c, ca, token, receipt, table, before, CLEAR_DELIVERY_WAIT)
+    controller_crash_bridge_guard(c, ca, token, unit, container_id, receipt)
+    rollback_timer_guard(unit)
+    current = controller_crash_state(unit)
+    require(controller_crash_alive(current)
+            and current["ExecMainPID"] == initial["ExecMainPID"]
+            and current["ExecMainStartTimestampMonotonic"] ==
+                initial["ExecMainStartTimestampMonotonic"],
+            "temporary controller changed before crash")
+    active, after = observations(table)
+    require(active and counter_delta(before, after)["local_input"] > 0,
+            "active device diversion not established; no crash induced")
+    require(time.monotonic() - started < 60, "crash-test preparation exceeded deadline")
+    say("Active message, temporary diversion and independent rollback verified: PASS")
+    # Only the exact randomized test service and its own children. No
+    # ExecStop/ExecStopPost or restart on this one service; the rollback
+    # timer and the launcher finally block remain independent of it.
+    cmd("systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", unit, timeout=3)
+    say("Temporary controller SIGKILL issued; bridge left running.")
+    # Demand evidence of the real kernel lease after process death, not merely
+    # that a pre-crash lease existed. If it expires too quickly to observe,
+    # this run is inconclusive and the normal cleanup still executes.
+    wait_controller_killed(unit, initial)
+    active, _ = observations(table)
+    require(active, "live kernel lease after controller death not observed")
+    say("Controller killed; routing table and active kernel lease still present: PASS")
+    time.sleep(7)
+    require(controller_crash_killed(controller_crash_state(unit), initial),
+            "controller did not remain dead")
+    rollback_timer_guard(unit)
+    active, before = observations(table)
+    require(not active, "kernel diversion still active after crash grace period")
+    controller_crash_bridge_guard(c, ca, token, unit, container_id, receipt)
+    say("Kernel lease expired with controller dead, table intact and message active: PASS")
+    say(f"=== NATIVE RECOVERY WITH CONTROLLER DEAD ({BRIDGE_CRASH_RECOVERY_SECONDS}s) ===")
+    begin = time.time()
+    captures = capture_window(recovery_filters(DEVICE), BRIDGE_CRASH_RECOVERY_SECONDS)
+    end = time.time()
+    require(controller_crash_killed(controller_crash_state(unit), initial),
+            "controller did not remain dead during native recovery")
+    rollback_timer_guard(unit)
+    active, after = observations(table)
+    controller_crash_bridge_guard(c, ca, token, unit, container_id, receipt)
+    evidence = recovery_phase(captures, DEVICE, target, begin, end, "AFTER CONTROLLER CRASH")
+    delta = counter_delta(before, after)
+    outside = {p[3] for p in captures["posts"] if p[1] == DEVICE and p[4] == 80} - set(target_tuple(target))
+    say(f"Distinct flight POST destinations outside scope: {len(outside)}")
+    say(f"Native outbound packets: {delta['native_to_api']}")
+    say(f"Native inbound packets: {delta['native_from_api']}")
+    say(f"Redirected INPUT packets: {delta['local_input']}")
+    say("Controller dead, same live bridge and unchanged active message: PASS")
+    check_resolved_scope(target)
+    require(time.monotonic() - started < BRIDGE_CRASH_TTL,
+            "recovery observation exceeded original message lifetime")
+    passed = (not outside and not active and all(len(p) < 500 for p in captures.values())
+              and delta["local_input"] == 0 and delta["native_to_api"] > 0
+              and delta["native_from_api"] > 0 and evidence["posts"] > 0
+              and evidence["response_data"] > 0)
+    say("CONTROLLER CRASH NATIVE ROUTING: " + ("PASS" if passed else "INCONCLUSIVE"))
+    say("CONTROLLER CRASH HTTP SUCCESS: " +
+        ("PASS" if passed and evidence["http_2xx"] else "INCONCLUSIVE"))
+    require(passed and evidence["http_2xx"], "native recovery after controller crash not established")
+    say("Kernel fail-open recovery verified before cleanup and original message expiry.")
+
+
 def post_cleanup_recovery(target):
     say(f"=== READ-ONLY OBSERVATION AFTER VERIFIED CLEANUP ({POST_CLEANUP_SECONDS}s) ===")
     require(not any(t.startswith("flightwall_lab_") for t in tables()),
@@ -923,12 +1103,13 @@ def main():
     modes = ap.add_mutually_exclusive_group()
     modes.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
     modes.add_argument("--multi-test", action="store_true", help="verified hostname multi-address clear/expiry test")
+    modes.add_argument("--controller-crash-test", action="store_true", help="bounded crash of only the temporary lab routing controller")
     modes.add_argument("--bridge-crash-test", action="store_true", help="bounded crash of only the temporary lab bridge")
     modes.add_argument("--hostname-test", action="store_true", help="bounded runtime hostname refresh with native traffic evidence")
     modes.add_argument("--recovery-test", action="store_true", help="single message and continuous recovery observation")
     modes.add_argument("--passive-only", action="store_true", help="read-only poll cadence and connection investigation")
     a = ap.parse_args()
-    hostname_mode = a.hostname_test or a.bridge_crash_test
+    hostname_mode = a.hostname_test or a.bridge_crash_test or a.controller_crash_test
     a.multi_test = a.multi_test or hostname_mode
     require(socket.gethostname().split(".")[0].lower() == a.host.lower(), "wrong gateway host")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", a.existing_container)
@@ -1012,6 +1193,8 @@ def main():
             cmd("docker", "build", "-t", image, build, timeout=600)
     target = discover_targets() if a.multi_test else discover_target()
     ident = secrets.token_hex(8)
+    if a.controller_crash_test:
+        rehearse_controller_crash(ident)
     if a.automatic or a.recovery_test or a.multi_test:
         table = "flightwall_lab_" + ident
         require(table not in tables(), "diagnostic table name already in use")
@@ -1052,11 +1235,13 @@ def main():
     diagnostic_started = False
     try:
         say("=== ARM INDEPENDENT ROLLBACK ===")
-        # Both the independently scheduled rollback and the service's stop
-        # hook can clean this exact randomized test scope.
+        # Independent rollback remains armed in every mode. The normal stop
+        # hook is deliberately absent only in the controller-crash experiment.
         cmd("systemd-run", "--unit", unit + "-rollback", "--on-active=390s",
             "/usr/bin/python3", "-I", str(script), "rollback", str(root))
         armed = True
+        if a.controller_crash_test:
+            rollback_timer_guard(unit)
         cmd("docker", "run", "-d", "--name", unit, "--network", "host",
             "--user", f"{st.st_uid}:{st.st_gid}", "--cap-drop=ALL",
             "--security-opt", "no-new-privileges", "--read-only", "--restart=no",
@@ -1075,9 +1260,11 @@ def main():
                     raise PreflightError("bridge authenticated HTTPS readiness failed") from None
                 time.sleep(1)
         say("Existing HA enrollment and authenticated HTTPS: PASS")
+        stop_properties = (["--property", "Restart=no", "--property", "KillMode=control-group"]
+                           if a.controller_crash_test else
+                           ["--property", f"ExecStopPost=/usr/bin/python3 -I {script} cleanup {root}"])
         cmd("systemd-run", "--unit", unit, "--property", "RuntimeMaxSec=310s",
-            "--property", "TimeoutStopSec=10s",
-            "--property", f"ExecStopPost=/usr/bin/python3 -I {script} cleanup {root}",
+            "--property", "TimeoutStopSec=10s", *stop_properties,
             "/usr/bin/python3", "-I", str(script), "route", str(root))
         for _ in range(10):
             if "flightwall_lab_" + ident in tables():
@@ -1091,7 +1278,10 @@ def main():
             time.sleep(1)
         else:
             raise PreflightError("controller failed to arm")
-        if a.bridge_crash_test:
+        if a.controller_crash_test:
+            diagnostic_started = True
+            controller_crash_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
+        elif a.bridge_crash_test:
             diagnostic_started = True
             bridge_crash_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
         elif a.recovery_test:
@@ -1142,7 +1332,7 @@ def main():
                 say(f"Controller successful hostname lookups: {lookups}")
                 say(f"Controller lookups during active diversion: {active_lookups}")
                 say("Initial hostname scope stable: " + ("NO" if unstable else "YES"))
-                if not a.bridge_crash_test:
+                if not (a.bridge_crash_test or a.controller_crash_test):
                     say("Runtime hostname refresh evidence: " +
                         ("PASS" if lookups >= 2 and active_lookups >= 1 and not unstable
                          else "INCONCLUSIVE"))
