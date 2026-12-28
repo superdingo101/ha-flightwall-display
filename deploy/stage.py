@@ -181,8 +181,19 @@ def generate_pki(pki, bridge, routing, control):
     ext.unlink()
 
 
-def safe_root(root):
+def require_separate_migration_root(root, source):
+    # safe_root has already verified the destination is canonical. Reject
+    # aliases for the source as well; compare path components, not strings.
+    require(source.is_absolute() and source.resolve() == source and source.is_dir(),
+            'invalid migration directory')
+    require(not root.is_relative_to(source) and not source.is_relative_to(root),
+            'staging destination must be separate from the original container mount')
+
+
+def safe_root(root, *, migration_source=None):
     require(root.is_absolute() and SAFE_PATH.fullmatch(str(root)) and root.resolve() == root and root != Path('/'), 'expected a safe absolute destination')
+    if migration_source is not None:
+        require_separate_migration_root(root, migration_source)
     for parent in root.parents:
         st = parent.lstat()
         require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022, 'destination ancestors must be root-owned and not writable by group/others')
@@ -246,7 +257,7 @@ def main(argv=None):
         require(VERSION.fullmatch(a.version), 'explicit version tag required')
         require(bool(a.migrate_from) == bool(a.existing_container), 'migration requires both original directory and container')
         n = network_settings(a.interface, a.device, a.listener, a.control, a.device_port, a.control_port)
-        safe_root(a.root)
+        safe_root(a.root, migration_source=a.migrate_from)
         preflight(n, a.migrate_from, a.existing_container)
         identity = (migrated_enrollment(a.migrate_from, n) if a.migrate_from else
                     enrollment(str(uuid.uuid4()), a.label, secrets.token_urlsafe(32)))
