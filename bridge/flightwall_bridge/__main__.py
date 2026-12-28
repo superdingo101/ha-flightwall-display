@@ -1,4 +1,4 @@
-"""Bounded, unprivileged laboratory server. Network provisioning is external."""
+"""Unprivileged FlightWall server; finite lab mode by default. Network provisioning is external."""
 from __future__ import annotations
 
 import argparse
@@ -47,13 +47,23 @@ def read_private_token(path: Path) -> str:
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--duration", type=int, default=180, choices=range(30, 3601), metavar="30-3600")
+    lifetime = parser.add_mutually_exclusive_group()
+    lifetime.add_argument("--duration", type=int, default=180, choices=range(30, 3601), metavar="30-3600")
+    lifetime.add_argument("--service", action="store_true", help="explicitly run until stopped")
     return parser.parse_args(argv)
 
 
-def load_config(path: Path):
-    with path.open(encoding="utf-8") as file:
-        config = json.loads(file.read(8193))
+def load_config(path: Path, *, service=False):
+    if service:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "r", encoding="utf-8") as file:
+            info = os.fstat(file.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+                    info.st_mode & 0o022 or info.st_size > 8192):
+                raise ValueError("service configuration must be a bounded root-owned file")
+            config = json.loads(file.read(8193))
+    else:
+        with path.open(encoding="utf-8") as file:
+            config = json.loads(file.read(8193))
     required = {"display_id", "label", "device_source", "token_file", "control_bind", "control_port", "device_bind", "device_port"}
     if type(config) is not dict or not required <= config.keys() or config.keys() - required - {"tls_cert", "tls_key"}:
         raise ValueError("invalid config keys")
@@ -70,10 +80,16 @@ def load_config(path: Path):
     token = read_private_token(Path(config["token_file"]))
     enrollment = Enrollment(config["display_id"], config["label"], str(source), token)
     cert, key = config.get("tls_cert"), config.get("tls_key")
-    if bool(cert) != bool(key) or (not control.is_loopback and not cert):
+    if bool(cert) != bool(key) or ((service or not control.is_loopback) and not cert):
         raise ValueError("non-loopback control requires TLS certificate and key")
     context = None
     if cert:
+        if service:
+            for name, owner, forbidden in ((cert, 0, 0o022), (key, os.getuid(), 0o077)):
+                info = Path(name).lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or
+                        info.st_mode & forbidden or not 0 < info.st_size <= 32768):
+                    raise ValueError("invalid service TLS file")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(cert, key)
@@ -99,7 +115,8 @@ async def run(settings, duration):
             await runner.setup()
         await web.TCPSite(runners[0], control_host, control_port, ssl_context=tls).start()
         await web.TCPSite(runners[1], device_host, device_port).start()
-        print("FlightWall lab listeners ready; network configuration unchanged", flush=True)
+        print("FlightWall service listeners ready" if duration is None else
+              "FlightWall lab listeners ready; network configuration unchanged", flush=True)
         try:
             await asyncio.wait_for(stop.wait(), timeout=duration)
         except asyncio.TimeoutError:
@@ -120,8 +137,8 @@ def main(argv=None):
         return 2
     args = parse_args(argv)
     try:
-        settings = load_config(args.config)
-        asyncio.run(run(settings, args.duration))
+        settings = load_config(args.config, service=args.service)
+        asyncio.run(run(settings, None if args.service else args.duration))
     except (ValueError, TypeError, OSError, RuntimeError):
         print("FlightWall lab startup failed: check private configuration, TLS and listener availability", file=sys.stderr)
         return 1
