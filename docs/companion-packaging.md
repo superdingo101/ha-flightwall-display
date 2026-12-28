@@ -112,8 +112,11 @@ subnets, correct local routes and available private listener addresses. Reserve
 the device IP before use. The optional existing laboratory migration checks
 the stopped original host-network container and its existing `/lab` mount,
 reads the bounded flat token file and original configuration, and requires
-matching device and gateway addresses and ports. It preserves the UUID and
-credential without writing to the original directory. This does not validate
+matching device and gateway addresses and ports. The new root must be
+completely separate from the original mount (neither equal to, inside, nor
+an ancestor of it); path aliases are rejected before any staging. This
+keeps the new CA signing key outside the old container mount. Migration
+preserves the UUID and credential without writing to the original directory. This does not validate
 live vendor traffic, and staging is not authorization to run the services.
 
 The laboratory CA and leaf originally expired after 24 hours. Staging creates
