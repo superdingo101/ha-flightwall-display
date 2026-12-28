@@ -7,6 +7,7 @@ import fcntl
 import http.client
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -967,6 +968,95 @@ def controller_crash_test(c, ca, token, table, target, unit):
     say("Kernel fail-open recovery verified before cleanup and original message expiry.")
 
 
+HA_RESTART_TTL = 180
+HA_RESTART_START_WAIT = 65
+HA_RESTART_CLEAR_WAIT = 125
+
+
+def ha_restart_active(status, original, elapsed):
+    """Same in-memory message, with its original monotonic expiration."""
+    remaining = status.get("remaining_seconds")
+    require(status.get("epoch") == original["epoch"]
+            and status.get("revision") == original["revision"]
+            and status.get("desired_state") == "message"
+            and type(remaining) in (int, float) and math.isfinite(remaining)
+            and remaining > 0
+            and abs(remaining - (original["remaining_seconds"] - elapsed)) <= 3,
+            "bridge message replaced, expired or original deadline changed")
+
+
+def ha_restart_test(c, ca, token, table, target, unit):
+    """Backup-side observer; only the enrolled disposable HA sends actions."""
+    say("=== HA RESTART RECOVERY; BASELINE FIRST ===")
+    rollback_timer_guard(unit)
+    pid = controller_pid(unit)
+    container = bridge_process_state(unit)
+    require(container[1:] == ("true", "0", "0"), "temporary bridge not freshly running")
+    initial = bridge_request(c, ca, token)
+    require(all(observe_native(c, ca, token, table, target, "BASELINE", initial)),
+            "healthy native baseline not established")
+    idle_status(c, ca, token, initial)
+    check_resolved_scope(target)
+    active, before = observations(table)
+    require(not active, "unexpected diversion before HA action")
+    say("=== RUN HA RESTART HELPER ON HOMEASSISTANT NOW ===")
+    deadline = time.monotonic() + HA_RESTART_START_WAIT
+    while True:
+        status = bridge_request(c, ca, token)
+        require(status.get("epoch") == initial["epoch"], "bridge epoch changed")
+        if status.get("desired_state") == "message":
+            seen = time.monotonic()
+            break
+        require(status.get("desired_state") == "idle" and status.get("revision") == initial["revision"],
+                "unexpected HA action before restart message")
+        require(time.monotonic() < deadline, "HA restart helper did not send a message in time")
+        time.sleep(1)
+    require(status.get("revision") == initial["revision"] + 1
+            and type(status.get("remaining_seconds")) in (int, float)
+            and HA_RESTART_TTL - 15 <= status["remaining_seconds"] <= HA_RESTART_TTL,
+            "unexpected HA restart message revision or lifetime")
+    original = status
+    wait_served(c, ca, token, original, table, before, CLEAR_DELIVERY_WAIT)
+    active, served = observations(table)
+    require(active and counter_delta(before, served)["local_input"] > 0,
+            "active physical diversion not established")
+    say("HA-originated message served; observing unchanged bridge state through HA restart.")
+    while True:
+        rollback_timer_guard(unit)
+        require(controller_pid(unit) == pid and bridge_process_state(unit) == container,
+                "bridge or controller changed during HA restart window")
+        status = bridge_request(c, ca, token)
+        elapsed = time.monotonic() - seen
+        require(elapsed < HA_RESTART_CLEAR_WAIT and elapsed + 5 < original["remaining_seconds"],
+                "HA clear not observed before original expiry and acceptance deadline")
+        if status.get("desired_state") == "idle":
+            require(status.get("epoch") == original["epoch"]
+                    and status.get("revision") == original["revision"] + 1
+                    and status.get("remaining_seconds") == 0,
+                    "unexpected idle state after HA restart")
+            break
+        ha_restart_active(status, original, elapsed)
+        require(status.get("last_served_revision") == original["revision"],
+                "original message delivery evidence changed")
+        active, _ = observations(table)
+        if not active:
+            # HA may clear between the status and kernel observations. Re-read
+            # before treating a disappearing diversion as a failure.
+            latest = bridge_request(c, ca, token)
+            require(latest.get("desired_state") == "idle",
+                    "diversion did not remain active while message was active")
+            continue
+        time.sleep(2)
+    say("Bridge retained original revision and deadline until HA clear: PASS")
+    check_resolved_scope(target)
+    require(all(observe_native(c, ca, token, table, target, "AFTER HA CLEAR", status)),
+            "native recovery after HA clear not established")
+    require(controller_pid(unit) == pid and bridge_process_state(unit) == container,
+            "bridge or controller changed before recovery completed")
+    say("HA RESTART BRIDGE AND NATIVE RECOVERY: PASS")
+    say("Combine with HA-side process restart and action evidence; no visual claim.")
+
+
 def post_cleanup_recovery(target):
     say(f"=== READ-ONLY OBSERVATION AFTER VERIFIED CLEANUP ({POST_CLEANUP_SECONDS}s) ===")
     require(not any(t.startswith("flightwall_lab_") for t in tables()),
@@ -1125,12 +1215,13 @@ def main():
     modes.add_argument("--automatic", action="store_true", help="automated clear/expiry and native traffic check")
     modes.add_argument("--multi-test", action="store_true", help="verified hostname multi-address clear/expiry test")
     modes.add_argument("--controller-crash-test", action="store_true", help="bounded crash of only the temporary lab routing controller")
+    modes.add_argument("--ha-restart-test", action="store_true", help="observe disposable HA actions and restart without changing HA on this host")
     modes.add_argument("--bridge-crash-test", action="store_true", help="bounded crash of only the temporary lab bridge")
     modes.add_argument("--hostname-test", action="store_true", help="bounded runtime hostname refresh with native traffic evidence")
     modes.add_argument("--recovery-test", action="store_true", help="single message and continuous recovery observation")
     modes.add_argument("--passive-only", action="store_true", help="read-only poll cadence and connection investigation")
     a = ap.parse_args()
-    hostname_mode = a.hostname_test or a.bridge_crash_test or a.controller_crash_test
+    hostname_mode = a.hostname_test or a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test
     a.multi_test = a.multi_test or hostname_mode
     require(socket.gethostname().split(".")[0].lower() == a.host.lower(), "wrong gateway host")
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", a.existing_container)
@@ -1261,7 +1352,7 @@ def main():
         cmd("systemd-run", "--unit", unit + "-rollback", "--on-active=390s",
             "/usr/bin/python3", "-I", str(script), "rollback", str(root))
         armed = True
-        if a.controller_crash_test:
+        if a.controller_crash_test or a.ha_restart_test:
             rollback_timer_guard(unit)
         cmd("docker", "run", "-d", "--name", unit, "--network", "host",
             "--user", f"{st.st_uid}:{st.st_gid}", "--cap-drop=ALL",
@@ -1302,6 +1393,9 @@ def main():
         if a.controller_crash_test:
             diagnostic_started = True
             controller_crash_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
+        elif a.ha_restart_test:
+            diagnostic_started = True
+            ha_restart_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
         elif a.bridge_crash_test:
             diagnostic_started = True
             bridge_crash_test(c, root / "ca.pem", token, "flightwall_lab_" + ident, target, unit)
@@ -1353,7 +1447,7 @@ def main():
                 say(f"Controller successful hostname lookups: {lookups}")
                 say(f"Controller lookups during active diversion: {active_lookups}")
                 say("Initial hostname scope stable: " + ("NO" if unstable else "YES"))
-                if not (a.bridge_crash_test or a.controller_crash_test):
+                if not (a.bridge_crash_test or a.controller_crash_test or a.ha_restart_test):
                     say("Runtime hostname refresh evidence: " +
                         ("PASS" if lookups >= 2 and active_lookups >= 1 and not unstable
                          else "INCONCLUSIVE"))
