@@ -10,6 +10,9 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("physical", Path(__file__).with_name("physical-on-demand.py"))
 lab = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(lab)
+ha_spec = importlib.util.spec_from_file_location("ha_restart", Path(__file__).with_name("ha-restart-acceptance.py"))
+ha_lab = importlib.util.module_from_spec(ha_spec)
+ha_spec.loader.exec_module(ha_lab)
 
 class LauncherTests(unittest.TestCase):
     def setUp(self):
@@ -79,16 +82,17 @@ class LauncherTests(unittest.TestCase):
     def test_main_order_and_start_failure_cleanup(self):
         from contextlib import ExitStack
         from types import SimpleNamespace
-        for failed, automatic, recovery, multi, hostname, crash, controller in (
-            (False,False,False,False,False,False,False),(True,False,False,False,False,False,False),
-            (False,True,False,False,False,False,False),(True,True,False,False,False,False,False),
-            (False,False,True,False,False,False,False),(True,False,True,False,False,False,False),
-            (False,False,False,True,False,False,False),(True,False,False,True,False,False,False),
-            (False,False,False,False,True,False,False),(True,False,False,False,True,False,False),
-            (False,False,False,False,False,True,False),(True,False,False,False,False,True,False),
-            (False,False,False,False,False,False,True),(True,False,False,False,False,False,True),
+        for failed, automatic, recovery, multi, hostname, crash, controller, ha_restart in (
+            (False,False,False,False,False,False,False,False),(True,False,False,False,False,False,False,False),
+            (False,True,False,False,False,False,False,False),(True,True,False,False,False,False,False,False),
+            (False,False,True,False,False,False,False,False),(True,False,True,False,False,False,False,False),
+            (False,False,False,True,False,False,False,False),(True,False,False,True,False,False,False,False),
+            (False,False,False,False,True,False,False,False),(True,False,False,False,True,False,False,False),
+            (False,False,False,False,False,True,False,False),(True,False,False,False,False,True,False,False),
+            (False,False,False,False,False,False,True,False),(True,False,False,False,False,False,True,False),
+            (False,False,False,False,False,False,False,True),(True,False,False,False,False,False,False,True),
         ):
-            with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi, hostname=hostname, crash=crash, controller=controller), tempfile.TemporaryDirectory() as d:
+            with self.subTest(failed=failed, automatic=automatic, recovery=recovery, multi=multi, hostname=hostname, crash=crash, controller=controller, ha_restart=ha_restart), tempfile.TemporaryDirectory() as d:
                 base = Path(d)
                 config = base / "config"
                 config.mkdir()
@@ -136,7 +140,7 @@ class LauncherTests(unittest.TestCase):
                     elif a[:3] == ("systemd-run", "--unit", unit):
                         route_cfg = json.loads((root / "route.json").read_text())
                         scope_cfg = json.loads((root / "scope.json").read_text())
-                        if hostname or crash or controller:
+                        if hostname or crash or controller or ha_restart:
                             self.assertEqual(route_cfg["api_hostname"], lab.API_HOST)
                             self.assertNotIn("destinations", route_cfg)
                             self.assertEqual(scope_cfg["observer_targets"], ["1.1.1.1", "8.8.8.8"])
@@ -171,6 +175,9 @@ class LauncherTests(unittest.TestCase):
                     argv.append("--bridge-crash-test")
                 if controller:
                     argv.append("--controller-crash-test")
+                if ha_restart:
+                    argv.append("--ha-restart-test")
+                ha_restart_check = unittest.mock.MagicMock()
                 rehearsal = unittest.mock.Mock(side_effect=lambda _: events.append(("rehearse",)))
                 controller_test = unittest.mock.MagicMock()
                 crash_test = unittest.mock.MagicMock()
@@ -191,6 +198,7 @@ class LauncherTests(unittest.TestCase):
                         (lab, "verify_status", lambda *a: None), (lab, "say", lambda *a: None),
                         (lab, "automatic_test", auto), (lab, "recovery_test", recover),
                         (lab, "bridge_crash_test", crash_test), (lab, "controller_crash_test", controller_test),
+                        (lab, "ha_restart_test", ha_restart_check),
                         (lab, "rehearse_controller_crash", rehearsal),
                         (lab, "post_cleanup_recovery", post_cleanup), (lab, "observations", lambda *a: (False,{})),
                         (lab.time, "sleep", lambda *a: None), (lab.secrets, "token_hex", lambda _: ident),
@@ -212,17 +220,19 @@ class LauncherTests(unittest.TestCase):
                 route = next(i for i, a in enumerate(events) if a[:3] == ("systemd-run", "--unit", unit))
                 self.assertLess(arm, bridge)
                 self.assertLess(bridge, route)
-                if automatic or recovery or multi or hostname or crash or controller:
+                if automatic or recovery or multi or hostname or crash or controller or ha_restart:
                     self.assertLess(events.index((lab.NFT,"-c","-f","-")),arm)
                 self.assertEqual(auto.call_count, int((automatic or multi or hostname) and not failed))
                 self.assertEqual(recover.call_count, int(recovery and not failed))
                 self.assertEqual(crash_test.call_count, int(crash and not failed))
                 self.assertEqual(controller_test.call_count, int(controller and not failed))
+                self.assertEqual(ha_restart_check.call_count, int(ha_restart and not failed))
                 if controller:
                     self.assertLess(events.index(("rehearse",)), arm)
+                if controller or ha_restart:
                     self.assertLess(events.index(("systemctl", "is-active", unit+"-rollback.timer")), bridge)
                 self.assertEqual(rehearsal.call_count, int(controller))
-                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname or crash or controller) and not failed))
+                self.assertEqual(events.count(("post-cleanup",)), int((recovery or multi or hostname or crash or controller or ha_restart) and not failed))
                 self.assertIn(("systemctl", "stop", unit+"-rollback.timer"), events)
 
     @staticmethod
@@ -364,6 +374,56 @@ class LauncherTests(unittest.TestCase):
                 else:
                     with self.assertRaises(lab.PreflightError):
                         lab.controller_crash_bridge_guard({}, None, "token", "temporary", container, receipt)
+
+    def test_ha_restart_requires_original_monotonic_message_deadline(self):
+        original = {"desired_state": "message", "epoch": "same", "revision": 1, "remaining_seconds": 179.0}
+        updated = {**original, "remaining_seconds": 150}
+        lab.ha_restart_active(updated, original, 29)
+        for changed in ({"epoch": "new"}, {"revision": 2}, {"desired_state": "idle"},
+                        {"remaining_seconds": 179}, {"remaining_seconds": 20},
+                        {"remaining_seconds": 0}, {"remaining_seconds": float("nan")},
+                        {"remaining_seconds": True}):
+            with self.subTest(changed=changed), self.assertRaises(lab.PreflightError):
+                lab.ha_restart_active({**updated, **changed}, original, 29)
+
+    def test_ha_restart_observer_never_mutates_and_requires_native_recovery(self):
+        from contextlib import ExitStack
+        container = ("a" * 64, "true", "0", "0")
+        idle = {"epoch": "e", "desired_state": "idle", "revision": 0, "remaining_seconds": 0}
+        message = {"epoch": "e", "desired_state": "message", "revision": 1,
+                   "remaining_seconds": 179, "last_served_revision": 1}
+        clear = {**idle, "revision": 2, "last_served_revision": 1}
+        zero = {k: 0 for k in lab.COUNTER_NAMES}
+        served = {**zero, "local_input": 6}
+        for case in ("pass", "changed_epoch", "reset_deadline", "bad_clear", "native_failure"):
+            with self.subTest(case=case), ExitStack() as stack:
+                second = {**message, "remaining_seconds": 169}
+                if case == "changed_epoch":
+                    second["epoch"] = "new"
+                if case == "reset_deadline":
+                    second["remaining_seconds"] = 180
+                final = {**clear, "revision": 3} if case == "bad_clear" else clear
+                status = stack.enter_context(patch.object(lab, "bridge_request", side_effect=[idle, message, second, final]))
+                native = stack.enter_context(patch.object(lab, "observe_native", side_effect=[(True, True), (case != "native_failure", case != "native_failure")]))
+                mutate = stack.enter_context(patch.object(lab, "mutate"))
+                stack.enter_context(patch.object(lab, "idle_status", return_value=idle))
+                stack.enter_context(patch.object(lab, "check_resolved_scope"))
+                stack.enter_context(patch.object(lab, "rollback_timer_guard"))
+                stack.enter_context(patch.object(lab, "controller_pid", return_value="123"))
+                stack.enter_context(patch.object(lab, "bridge_process_state", return_value=container))
+                stack.enter_context(patch.object(lab, "wait_served"))
+                stack.enter_context(patch.object(lab, "observations", side_effect=[(False, zero), (True, served), (True, served)]))
+                stack.enter_context(patch.object(lab.time, "monotonic", side_effect=[0, 1, 11, 20]))
+                stack.enter_context(patch.object(lab.time, "sleep"))
+                stack.enter_context(patch.object(lab, "say"))
+                if case == "pass":
+                    lab.ha_restart_test({}, None, "token", "table", ("1.1.1.1",), "unit")
+                    self.assertEqual(native.call_count, 2)
+                else:
+                    with self.assertRaises(lab.PreflightError):
+                        lab.ha_restart_test({}, None, "token", "table", ("1.1.1.1",), "unit")
+                mutate.assert_not_called()
+                self.assertTrue(all(len(call.args) == 3 for call in status.call_args_list))
 
     def test_controller_crash_proves_kernel_expiry_before_cleanup(self):
         from contextlib import ExitStack
@@ -942,6 +1002,121 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 lab.owner_write(f, "replacement")
             self.assertEqual(f.read_text(), "invented")
+
+class HARestartHelperTests(unittest.TestCase):
+    def container(self, config):
+        return {"Id": "a" * 64, "Name": "/daylight-ha-test", "Image": "sha256:test",
+                "State": {"Running": True, "Pid": 123, "StartedAt": "original"},
+                "Mounts": [{"Source": str(config), "Destination": "/config", "Type": "bind"}],
+                "HostConfig": {"NetworkMode": "host"}}
+
+    def test_restart_scope_exact_name_id_and_bind_mount(self):
+        config = Path("/tmp/daylight-ha-test/config")
+        original = self.container(config)
+        with patch.object(ha_lab, "docker", return_value=json.dumps([original])) as command:
+            self.assertEqual(ha_lab.inspect_container(config, original["Id"]), original)
+            command.assert_called_once_with("inspect", "--type", "container", original["Id"])
+        for changed in ({"Id": "b" * 64}, {"Name": "/homeassistant"},
+                        {"Mounts": [{"Source": "/production/config", "Destination": "/config", "Type": "bind"}]},
+                        {"State": {**original["State"], "Running": False}}):
+            with self.subTest(changed=changed), patch.object(ha_lab, "docker", return_value=json.dumps([{**original, **changed}])):
+                with self.assertRaises(ha_lab.AcceptanceError):
+                    ha_lab.inspect_container(config, original["Id"])
+
+    def test_loopback_listener_must_belong_to_test_container(self):
+        container = self.container(Path("/tmp/daylight-ha-test/config"))
+        for rows, valid in (("LISTEN 0 128 0.0.0.0:8124 0.0.0.0:* users:((\"python\",pid=123,fd=4))", True),
+                            ("LISTEN 0 128 0.0.0.0:8124 0.0.0.0:* users:((\"python\",pid=456,fd=4))", False),
+                            ("LISTEN 0 128 0.0.0.0:8124 0.0.0.0:*", False)):
+            with self.subTest(rows=rows), patch.object(ha_lab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, rows, "")), patch.object(ha_lab, "docker", return_value="PID\n123\n"):
+                if valid:
+                    ha_lab.verify_local_listener(container)
+                else:
+                    with self.assertRaises(ha_lab.AcceptanceError):
+                        ha_lab.verify_local_listener(container)
+        mapped = {**container, "HostConfig": {"NetworkMode": "bridge"},
+                  "NetworkSettings": {"Ports": {"8123/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8124"}]}}}
+        ha_lab.verify_local_listener(mapped)
+        mapped["NetworkSettings"]["Ports"]["8123/tcp"][0]["HostPort"] = "8123"
+        with self.assertRaises(ha_lab.AcceptanceError):
+            ha_lab.verify_local_listener(mapped)
+
+    def test_matching_enrollment_only(self):
+        display = "00000000-0000-4000-8000-000000000000"
+        entry = "a" * 26
+        device = "b" * 32
+        endpoint = "https://192.168.0.231:18081"
+        registries = {"core.config_entries": [{"domain": ha_lab.DOMAIN, "entry_id": entry,
+                                               "data": {"endpoint": endpoint, "display_id": display}}],
+                      "core.device_registry": [{"id": device, "identifiers": [[ha_lab.DOMAIN, display]],
+                                                "config_entries": [entry]}],
+                      "core.entity_registry": [{"platform": ha_lab.DOMAIN, "config_entry_id": entry,
+                                               "unique_id": display + "_desired_state", "entity_id": "sensor.lab_state"}]}
+        with patch.object(ha_lab, "load_registry", side_effect=lambda config, name, key: registries[name]):
+            self.assertEqual(ha_lab.enrollment(Path("/unused"), endpoint), (entry, device, "sensor.lab_state"))
+            with self.assertRaises(ha_lab.AcceptanceError):
+                ha_lab.enrollment(Path("/unused"), "https://192.168.0.2:18081")
+            registries["core.device_registry"].append(registries["core.device_registry"][0])
+            with self.assertRaises(ha_lab.AcceptanceError):
+                ha_lab.enrollment(Path("/unused"), endpoint)
+
+    def test_restart_once_then_clear_only_same_served_message(self):
+        from contextlib import ExitStack
+        config = Path("/tmp/daylight-ha-test/config")
+        container = self.container(config)
+        identity = container["Id"]
+        new = {**container, "State": {**container["State"], "StartedAt": "new"}}
+        target = ("entry", "device", "sensor.lab_state")
+        idle = {"revision": 0, "remaining_seconds": 0}
+        delivered = {"revision": 1, "last_served_revision": 1, "remaining_seconds": 165}
+        for case in ("pass", "no_new_process", "replaced", "extended", "unserved", "denied"):
+            with self.subTest(case=case), ExitStack() as stack:
+                now = [0]
+                restarted = [False]
+                ha = unittest.mock.Mock()
+                ha.state.return_value = ("idle", idle)
+                def inspect(config, identity):
+                    return new if restarted[0] and case != "no_new_process" else container
+                def restart(*args, **kw):
+                    self.assertEqual(args, ("restart", "--time", "10", identity))
+                    self.assertEqual(kw, {"timeout": 30})
+                    restarted[0] = True
+                after = {**delivered, "remaining_seconds": 90}
+                if case == "replaced":
+                    after["revision"] = 2
+                if case == "extended":
+                    after["remaining_seconds"] = 180
+                if case == "unserved":
+                    after["last_served_revision"] = None
+                checkpoints = iter((("idle", idle, 0), ("message", delivered, 15),
+                                    ("message", after, 90), ("idle", {"revision": 2, "remaining_seconds": 0}, 91)))
+                def await_mock(ha, entity, predicate, seconds, guard):
+                    state, attributes, clock = next(checkpoints)
+                    now[0] = clock
+                    guard()
+                    if not predicate(state, attributes):
+                        raise ha_lab.AcceptanceError("state not observed")
+                    return attributes
+                command = stack.enter_context(patch.object(ha_lab, "docker", side_effect=restart))
+                stack.enter_context(patch.object(ha_lab, "inspect_container", side_effect=inspect))
+                stack.enter_context(patch.object(ha_lab, "verify_local_listener"))
+                stack.enter_context(patch.object(ha_lab, "await_state", side_effect=await_mock))
+                stack.enter_context(patch.object(ha_lab.time, "monotonic", side_effect=lambda: now[0]))
+                stack.enter_context(patch.object(ha_lab, "say"))
+                def ready():
+                    if case == "denied":
+                        raise ha_lab.AcceptanceError("not authorized")
+                if case == "pass":
+                    ha_lab.run_acceptance(config, container, ha, "2026.11.1", target, ready)
+                    command.assert_called_once()
+                    self.assertEqual(ha.request.call_count, 2)
+                    self.assertEqual(ha.request.call_args.args, ("/api/services/flightwall_display/clear_message", {"device_id": "device"}))
+                else:
+                    with self.assertRaises(ha_lab.AcceptanceError):
+                        ha_lab.run_acceptance(config, container, ha, "2026.11.1", target, ready)
+                    self.assertEqual(command.call_count, 0 if case == "denied" else 1)
+                    self.assertEqual(ha.request.call_count, 0 if case == "denied" else 1)
+
 
 if __name__ == "__main__":
     unittest.main()
