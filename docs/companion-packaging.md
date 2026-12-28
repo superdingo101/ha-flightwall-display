@@ -40,8 +40,8 @@ TLS nor forwards, reads, stores or rewrites real flight responses.
 
 ## Compose configuration contract (for installer development)
 
-The provided `deploy/compose.yaml` has image references only. The future
-installer will stage a root-owned absolute directory, separate from the
+The provided `deploy/compose.yaml` has image references only. The separate staging tool
+creates a root-owned absolute directory, separate from the
 existing laboratory installation. Its layout is:
 
 | File/directory | Ownership | Mode | Container |
@@ -101,11 +101,48 @@ installation with matching Compose/configuration files before users are told
 to use them. No GitHub credentials should be necessary to pull a public
 release. None of these packages is assumed to exist yet.
 
+## Stage-only installer (candidate development)
+
+`deploy/stage.py` is a separate, reviewed-source command, not a running service.
+It needs Python 3 (standard library), OpenSSL, Docker Compose, `ip` and `nft`
+on the Linux gateway. It creates a **new** root-private directory, normally
+`/var/lib/flightwall-display`; it refuses to replace an existing directory.
+It requires explicit ingress, device and control addresses, distinct private
+subnets, correct local routes and available private listener addresses. Reserve
+the device IP before use. The optional existing laboratory migration checks
+the stopped original host-network container and its existing `/lab` mount,
+reads the bounded flat token file and original configuration, and requires
+matching device and gateway addresses and ports. It preserves the UUID and
+credential without writing to the original directory. This does not validate
+live vendor traffic, and staging is not authorization to run the services.
+
+The laboratory CA and leaf originally expired after 24 hours. Staging creates
+an independent local RSA CA (five years) and IP-SAN server leaf (one year),
+validates the chain and control IP, and retains the CA key in `pki/ca.key`
+mode 0600 outside both container mounts. The bridge key and token belong to UID
+65532; the controller gets a separate root-private token and the **public** CA.
+Back up the root-private PKI and enrollment securely. Never put the CA key or
+an enrollment token in GitHub, shell logs, a Compose environment variable or a
+chat. A new CA means the HA entry must be reconfigured to trust the new public
+CA before it can connect. Preserving the display UUID permits the existing HA
+entry and automations to survive this trust change. A private CA is trusted only
+for this integration, not installed into the host system trust store. A
+supported leaf renewal/CA rotation command and restart acceptance remain
+necessary before general release; do not keep a certificate past its expiry.
+
+The tool also copies the exact reviewed Compose file and creates `.env` with
+only the explicit candidate version and the absolute configuration root. It
+never runs Compose pull/up, edits network rules, replaces the original bridge,
+creates a system service, or contacts the vendor. Inspect the resulting staging
+layout and verify anonymous exact-image pulls before requesting an explicitly
+authorized bounded activation with independent rollback. Do not run commands
+from this draft on a real gateway until the matching review is complete.
+
 ## Remaining work before installation
 
-- Staged installer: validate gateway scope, config ownership and paths, TLS
-  certificate/CA rotation, existing enrollment migration, space and ports;
-  preserve original files/container, stage without starting, and verify rollback.
+- Verify stage-only migration on the target gateway after review; provide
+  documented certificate renewal, image pulls/manifest verification, activation
+  preflight, independent rollback and safe disable/uninstall.
 - Exact-head review and CI on all targets; verify anonymous candidate pulls
   by exact version/digest. Review OS image dependency and release integrity.
 - Bounded Compose physical acceptance with independent rollback, process kill
