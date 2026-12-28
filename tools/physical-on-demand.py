@@ -771,14 +771,35 @@ CONTROLLER_CRASH_PROPERTIES = (
     "ExecMainStartTimestampMonotonic", "ExecMainCode", "ExecMainStatus",
     "Result", "Restart", "NRestarts", "KillMode", "ExecStop", "ExecStopPost",
 )
+CONTROLLER_STOP_HOOKS = ("ExecStop", "ExecStopPost")
 
 
 def controller_crash_state(unit):
     args = [arg for key in CONTROLLER_CRASH_PROPERTIES for arg in ("-p", key)]
     lines = cmd("systemctl", "show", "--all", *args, unit, timeout=3).stdout.splitlines()
-    values = dict(line.split("=", 1) for line in lines if "=" in line)
-    require(values.keys() == set(CONTROLLER_CRASH_PROPERTIES),
+    pairs = [line.split("=", 1) for line in lines if "=" in line]
+    values = dict(pairs)
+    missing = set(CONTROLLER_CRASH_PROPERTIES) - values.keys()
+    require(len(pairs) == len(values)
+            and values.keys() <= set(CONTROLLER_CRASH_PROPERTIES)
+            and missing <= set(CONTROLLER_STOP_HOOKS),
             "controller process metadata unavailable")
+    if missing:
+        # Debian 12 systemd 252 omits empty ExecStop/ExecStopPost arrays
+        # even with show --all. Absence alone is not evidence of no hook.
+        # Read the typed properties of the exact disposable service; only
+        # a successful, explicitly empty D-Bus array establishes no hook.
+        require(re.fullmatch(r"flightwall-(?:on-demand|crash-rehearsal)-[0-9a-f]{16}", unit)
+                is not None, "unexpected controller metadata scope")
+        path = "/org/freedesktop/systemd1/unit/" + unit.replace("-", "_2d") + "_2eservice"
+        for key in CONTROLLER_STOP_HOOKS:
+            if key not in missing:
+                continue
+            result = cmd("busctl", "get-property", "org.freedesktop.systemd1", path,
+                         "org.freedesktop.systemd1.Service", key, timeout=3, check=False)
+            require(result.returncode == 0 and result.stdout.strip() == "a(sasbttttuii) 0",
+                    "controller empty stop-hook metadata not verified: " + key)
+            values[key] = ""
     return values
 
 
