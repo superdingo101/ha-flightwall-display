@@ -65,7 +65,9 @@ its token and CA paths are /config/token and /config/ca.pem. Token copies must
 match but remain separately owned. The CA signing key never belongs in
 either container. Bind sources must already exist; Compose must not
 auto-create them. No port publishing; explicit private-address bind persists.
-The two services share a version, limit log growth and restart unless stopped.
+The two services share a version and limit log growth. The current trial Compose
+contract deliberately disables automatic restart and gives the controller a
+finite runtime independent of the host rollback timer.
 Staging must **not** start them; explicit authorized startup and an
 independent rollback are separate installation steps.
 
@@ -142,6 +144,84 @@ creates a system service, or contacts the vendor. Inspect the resulting staging
 layout and verify anonymous exact-image pulls before requesting an explicitly
 authorized bounded activation with independent rollback. Do not run commands
 from this draft on a real gateway until the matching review is complete.
+
+## Bounded standard Compose activation (reviewed candidate only)
+
+This is the next acceptance stage, **not a permanent installation**. The only
+supported lifecycle root for this trial is `/var/lib/flightwall-display`.
+After an explicitly approved candidate is published and the exact matching
+source is obtained, stage first using the standard stage-only command above.
+For the existing test enrollment, use the stopped lab bridge migration option;
+the old container and config stay untouched. Verify the new public CA
+fingerprint and reconfigure only the disposable HA enrollment to trust it.
+
+The single lifecycle command takes the release's full source commit and both
+published multi-architecture manifest SHA-256 digests (from the candidate
+publication summary; never guess or look up “latest”). The staged version
+tag selects the pair. Example **template**, not runnable until those values
+are approved:
+
+```sh
+sudo python3 -B -E -s deploy/companion.py trial \
+  --revision REVIEWED_SOURCE_SHA \
+  --bridge-digest sha256:REVIEWED_BRIDGE_MANIFEST \
+  --routing-digest sha256:REVIEWED_ROUTING_MANIFEST \
+  --seconds 900
+```
+
+The tool revalidates network/listener scope, staged permissions, TLS and
+absence of competing containers and routing tables. It pulls both tagged
+prebuilt images; no local image build is performed. Exact expected manifest
+digest, revision label and native architecture must match before creation.
+The authenticated live TLS probe uses the staged CA, IP SAN, exact leaf
+fingerprint and enrolled display ID. The idle controller must have established
+its own table with no target lease. No HA actions or synthetic messages are
+sent by the installer itself.
+
+A root-private transaction receipt in
+`/var/lib/flightwall-display-lifecycle/trial.json` and a transient systemd
+rollback timer are installed **before** containers can be created. The timer
+starts counting before creation, so allow startup time within the trial.
+Containers have restart disabled; the controller also has its own finite
+lifetime (measured from controller start), including when Docker cleanup
+cannot complete. The renewal timer is started only after the verified live
+bridge and idle route; it is not enabled for boot. Root-owned verified host
+maintenance files and unit definitions are retained for reuse.
+
+Use the disposable HA automation to check message display, replacement,
+expiry and explicit clear. Verify normal native flight API exchanges after
+each idle transition and after rollback. An authenticated status probe, an
+empty routing set and HTTP success do not establish what appeared on the
+screen. If testing renewal, use the previously documented deliberate early
+renewal command while sufficient trial time remains.
+
+For status or early stop, the same installed command is used:
+
+```sh
+sudo python3 -B -E -s /usr/local/lib/flightwall-display/companion.py status
+sudo python3 -B -E -s /usr/local/lib/flightwall-display/companion.py stop
+```
+
+Stop and deadline rollback remove only exact project containers matching the
+recorded image IDs, service labels and bind mounts. The controller is stopped
+first; its table is removed only with the persisted owning marker verified.
+The renewal timer is stopped, its active check allowed to finish, then the
+bridge is removed. No image, enrollment, CA key, old lab service, other
+container, unrelated nft table or conntrack entry is removed. A stale timer
+with a different transaction ID is a no-op. A reboot abandons the trial
+because neither container restarts and the renewal timer is not enabled;
+use the same stop command to reconcile any retained receipt/stopped containers.
+If cleanup cannot be verified, retain the receipt and inspect the exact
+units and containers; do not assume success or manually delete credentials.
+A blocked Docker daemon may prevent removal; the independent bounded
+controller lifetime and short kernel leases limit routing even then, but do
+not guarantee the immediate disappearance of existing connection mappings.
+Do not run old lab scripts, manual Compose commands, standalone timer
+installation, or offline maintenance concurrently with the lifecycle.
+
+The normal install will eventually explicitly enable restart and renewal only
+after bounded physical acceptance. Upgrade/uninstall removal of retained host
+files and permanent reboot acceptance are separate, still outstanding gates.
 
 ## Certificate maintenance (offline, reviewed-source tools)
 
@@ -236,8 +316,10 @@ leaf against the running service before retiring the pending generation.
 If the active pair cannot be verified but the retained leaf is actually
 being served, it can restore the retained pair. If neither can be verified,
 retain both and investigate; do not delete or publish the recovery files.
-For administrative offline maintenance/disable, first disable the timer and
-wait for any in-progress check to finish:
+For a bounded Compose trial use its lifecycle stop command above; do not
+run the standalone timer installer or disable the timer independently. For
+a future permanent installation, offline maintenance must first disable the
+timer and wait for any in-progress check to finish:
 
 ```sh
 sudo systemctl disable --now flightwall-certificate-renewal.timer
@@ -250,8 +332,7 @@ No automated CA replacement or HA trust change is performed.
 
 ### Offline renewal, CA rotation and recovery
 
-Before **offline** mutation, arrange a maintenance window and use the forthcoming
-reviewed lifecycle/disable command to remove the companion Compose
+Before **offline** mutation, arrange a maintenance window and use the reviewed trial stop command (or forthcoming permanent disable command) to remove the companion Compose
 containers (including stopped containers) and verify native routing is
 restored. Do not manually start the containers or any lab runner during the
 operation. An ordinary Compose restart or stop alone is insufficient. Only
@@ -318,14 +399,15 @@ credentials. Keep them root-private, outside all runtime mounts, and include
 them only in appropriately protected backups. Once an actual restart and HA
 trust check succeed, securely retire unneeded recovery generations under
 the owner's backup policy. No automatic deletion of offline recovery snapshots, CA re-trust or
-container restart is performed. The supported activation/rollback lifecycle
-and on-device maintenance acceptance remain outstanding.
+container restart is performed. The bounded trial lifecycle is implemented; permanent activation and
+on-device maintenance acceptance remain outstanding.
 
 ## Remaining work before installation
 
-- Verify stage-only migration on the target gateway after review; provide
-  physical certificate renewal/rotation acceptance, image pulls/manifest verification, activation
-  preflight, independent rollback and safe disable/uninstall.
+- Verify stage-only migration on the target gateway after review; execute
+  the bounded standard Compose trial including physical certificate renewal/rotation,
+  exact manifest pull and automatic rollback. Permanent enable, upgrade and uninstall
+  remain separate acceptance gates.
 - Exact-head review and CI on all targets; verify anonymous candidate pulls
   by exact version/digest. Review OS image dependency and release integrity.
 - Bounded Compose physical acceptance with independent rollback, process kill

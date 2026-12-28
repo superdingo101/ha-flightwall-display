@@ -105,7 +105,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--state-dir', required=True, type=Path)
+    parser.add_argument('--duration', type=int, metavar='30-1800',
+                        help='optional independent finite trial lifetime in seconds')
     args = parser.parse_args(argv)
+    if args.duration is not None and not 30 <= args.duration <= 1800:
+        parser.error('trial duration must be 30-1800 seconds')
     if os.geteuid() != 0:
         parser.error('requires an explicitly authorized gateway administrator')
     stopped = False
@@ -128,7 +132,7 @@ def main(argv=None):
             raise ValueError('invalid CA file')
         lease.verify_ingress(config)
         with lease.gateway_guard():
-            lease.run(config, None, route=OwnedLease(config, args.state_dir),
+            lease.run(config, args.duration, route=OwnedLease(config, args.state_dir),
                       stopped=lambda: stopped)
     except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
         print('Routing service stopped: check configuration, TLS, ownership and nftables; any target lease expires independently',

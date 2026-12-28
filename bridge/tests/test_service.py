@@ -143,6 +143,23 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args(['--config', '/unused', '--service', '--duration', '30'])
 
+    def test_routing_service_preserves_unbounded_mode_and_accepts_trial_duration(self):
+        from contextlib import nullcontext
+        args = ['--config', '/unused', '--state-dir', '/unused']
+        with patch.object(service.os, 'geteuid', return_value=0), \
+                patch.object(service.lease.Settings, 'load', return_value=config()), \
+                patch.object(service.Path, 'lstat', return_value=SimpleNamespace(
+                    st_mode=stat.S_IFREG | 0o444, st_uid=0, st_size=100)), \
+                patch.object(service.signal, 'signal'), patch.object(lease, 'verify_ingress'), \
+                patch.object(lease, 'gateway_guard', side_effect=nullcontext), \
+                patch.object(lease, 'run') as run:
+            self.assertEqual(service.main(args), 0)
+            self.assertIsNone(run.call_args.args[1])
+            self.assertEqual(service.main(args + ['--duration', '600']), 0)
+            self.assertEqual(run.call_args.args[1], 600)
+            with self.assertRaises(SystemExit):
+                service.main(args + ['--duration', '1801'])
+
     def test_unbounded_loop_still_uses_finite_leases_and_stops(self):
         tick = [0.]
         route, client = Mock(), Mock()

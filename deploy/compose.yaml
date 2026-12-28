@@ -1,5 +1,5 @@
-# Draft companion deployment contract. Stage with pull/config; do not start
-# on a real gateway until installation, certificate and rollback gates pass.
+# Draft companion deployment contract. Bounded lifecycle activation only;
+# permanent restart policy requires a separate acceptance gate.
 name: flightwall-display
 services:
   bridge:
@@ -9,7 +9,7 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
+    restart: "no"
     stop_grace_period: 20s
     volumes:
       - type: bind
@@ -25,13 +25,14 @@ services:
         max-file: "2"
   routing:
     image: ghcr.io/superdingo101/flightwall-routing:${FLIGHTWALL_VERSION:?Set a reviewed release version}
+    command: ["--config", "/config/routing.json", "--state-dir", "/state", "--duration", "${FLIGHTWALL_TRIAL_SECONDS:-900}"]
     network_mode: host
     user: "0:0"
     read_only: true
     cap_drop: [ALL]
     cap_add: [NET_ADMIN]
     security_opt: ["no-new-privileges:true"]
-    restart: unless-stopped
+    restart: "no"
     stop_grace_period: 15s
     depends_on:
       - bridge
