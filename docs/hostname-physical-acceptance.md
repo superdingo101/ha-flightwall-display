@@ -137,3 +137,66 @@ This proves fail-open for new connections if the running controller dies,
 rather than attributing restoration to a cleanup hook or message expiry.
 It does not measure exact recovery latency or guarantee an already established
 NAT connection is migrated, and it does not establish visual rendering.
+
+## Controller-crash acceptance result
+
+Owner-reported Backup acceptance at reviewed
+`d019c69a3a6ccb67cc8ae3667ca2243cd67a3e1e`:
+
+- Systemd 252 inert SIGKILL/no-hook rehearsal passed. Baseline four native
+  flight POSTs and four matched HTTP 2xx packets; no redirected INPUT.
+- Local synthetic message served in 8.2s; active lease verified before and
+  after the temporary controller SIGKILL. Lease expired without service
+  cleanup, with the bridge still running and original message active.
+- During 55.2 seconds with the controller dead: six native flight POSTs,
+  six matched HTTP 2xx packets, 48 native outbound and 39 native inbound
+  forwarding packets, zero redirected INPUT, zero out-of-scope destinations.
+- Same original active message and live bridge verified before the original
+  message expiry and independent cleanup. Six hostname lookups; initial scope
+  stable, one lookup during active diversion.
+- Cleanup passed and original bridge/HA enrollment preserved. Five native
+  flight POSTs and five matched HTTP 2xx packets during the 55.1-second
+  read-only post-cleanup observation.
+
+This closes the bounded controller-crash acceptance gate for this enrolled
+device and gateway. It does not establish a precise recovery latency,
+simultaneous failure behavior, or physical display contents.
+
+## Next bounded acceptance: disposable Home Assistant restart
+
+This is a two-host test, because Backup is the enrolled gateway and the
+disposable HA container (`daylight-ha-test`, port 8124) is on `homeassistant`.
+No production HA restart, credential transfer or modification to either
+HA config entry is needed. The reload regression test also covers message
+expiry while the integration is unloaded against an independent real local
+bridge; that regression is not a process restart.
+
+Prepare `tools/ha-restart-acceptance.py` on the HA host with a temporary,
+owner-created test HA admin API token typed into a hidden terminal prompt.
+The helper checks the exact disposable container name, immutable ID, bind
+mount and local API listener, and matches the physical FlightWall enrollment
+and diagnostic entity via the disposable registries. The HA token is used
+only on loopback and is not printed, persisted or sent to Backup. The helper
+waits for explicit owner authorization at the Backup ready prompt; revoke the
+temporary token after the test. If the local endpoint or enrollment cannot be
+verified, stop rather than selecting another HA instance.
+
+On Backup, `--ha-restart-test` uses the existing finite hostname-mode lab
+controller, bridge and independent rollback. It verifies the native baseline,
+then waits up to 65 seconds for the HA helper to show a 180-second synthetic
+message. Backup observes the actual physical message delivery, same bridge
+epoch/revision, original decreasing deadline, same controller PID and same
+running bridge. Backup never sends show or clear actions in this mode.
+
+The HA helper shows the message via the real HA action, waits for the
+served revision on HA's diagnostic entity, and restarts only the verified
+disposable Docker container once. It checks a different Docker process start
+timestamp with the same ID, reads the same active revision/remaining time
+via the reconnected HA API, and clears that message via the real HA action.
+It never retries a mutation or restart of unknown outcome. Backup requires
+explicit idle transition before the original deadline, the native route and
+HTTP success after clear, and verified cleanup and post-cleanup observation.
+Both hosts' results are required; the network observer alone cannot prove HA
+actually restarted. All physical routing changes remain bounded by the
+same controller runtime, bridge lifetime and independent rollback as before.
+Visual rendering is not a requirement of this test.
