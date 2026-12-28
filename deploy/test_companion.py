@@ -30,6 +30,11 @@ class LifecycleTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        # The CLI deliberately sets a private process umask. Unlike a real
+        # standalone invocation, this test calls main in the test runner.
+        original_umask = os.umask(0o077)
+        os.umask(original_umask)
+        self.addCleanup(os.umask, original_umask)
         self.base = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.root = self.base / 'root'
         self.root.mkdir(mode=0o700)

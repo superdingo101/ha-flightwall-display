@@ -132,7 +132,7 @@ def inspect_images(tag, revision, digests):
 
 def unit_properties(unit):
     keys = ('FragmentPath', 'DropInPaths', 'ActiveState', 'UnitFileState')
-    raw = systemctl('show', '--no-pager', *(f'--property={k}' for k in keys),
+    raw = systemctl('show', '--all', '--no-pager', *(f'--property={k}' for k in keys),
                     unit).decode().splitlines()
     values = dict(line.split('=', 1) for line in raw)
     require(set(values) == set(keys) and len(raw) == len(keys), 'incomplete systemd metadata')
