@@ -3,6 +3,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*-rc.*"]
   workflow_dispatch:
     inputs:
       publish_candidate:
@@ -33,6 +34,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Verify explicit candidate tag format
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE: ${{ github.ref_name }}
+        run: '[[ "$RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]'
       - name: Build native images
         env:
           ARCH: ${{ matrix.arch }}
@@ -63,15 +69,33 @@ jobs:
               assert not service.get('privileged')
               assert service['read_only']
               assert service.get('cap_add', []) == (['NET_ADMIN'] if name == 'routing' else [])
-              assert all(not v['bind']['create_host_path'] for v in service['volumes'])
+              assert all(v['type'] == 'bind' and not v.get('bind', {}).get('create_host_path', False) for v in service['volumes'])
           PY
+          # Compose omits false-valued fields in normalized JSON. Verify that
+          # it really refuses a missing source, without starting any service
+          # on a real gateway or using the registry.
+          root=$(mktemp -d)
+          export FLIGHTWALL_VERSION=v0.0.0-rc.1 FLIGHTWALL_ROOT="$root"
+          docker tag flightwall-bridge:ci "ghcr.io/superdingo101/flightwall-bridge:$FLIGHTWALL_VERSION"
+          cleanup() {
+            docker compose -p fw-ci-missing -f deploy/compose.yaml down >/dev/null 2>&1 || true
+            rmdir "$root"
+          }
+          trap cleanup EXIT
+          if docker compose -p fw-ci-missing -f deploy/compose.yaml run --rm --no-deps --pull never bridge --help >/tmp/missing-bind.log 2>&1; then
+            echo 'Compose incorrectly accepted a missing source'; exit 1
+          fi
+          grep -Ei 'bind source path does not exist' /tmp/missing-bind.log
+          test ! -e "$root/bridge"
+          test ! -e "$root/routing"
+          test ! -e "$root/state"
       - name: Archive exactly the tested candidate images
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_candidate && github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && github.repository == 'superdingo101/ha-flightwall-display' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_candidate))
         run: |
           mkdir -p image-export
           docker save flightwall-bridge:ci flightwall-routing:ci | gzip -1 > image-export/images.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_candidate && github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && github.repository == 'superdingo101/ha-flightwall-display' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_candidate))
         with:
           name: companion-${{ matrix.arch }}
           path: image-export/images.tar.gz
@@ -81,7 +105,7 @@ jobs:
   publish:
     # No publication from PRs or normal branch pushes. Stable release
     # publication remains a separate gate after permanent acceptance.
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_candidate && github.ref_type == 'tag' && github.repository == 'superdingo101/ha-flightwall-display'
+    if: github.ref_type == 'tag' && github.repository == 'superdingo101/ha-flightwall-display' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_candidate))
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
