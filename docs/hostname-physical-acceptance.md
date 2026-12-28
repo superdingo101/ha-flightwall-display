@@ -200,3 +200,62 @@ Both hosts' results are required; the network observer alone cannot prove HA
 actually restarted. All physical routing changes remain bounded by the
 same controller runtime, bridge lifetime and independent rollback as before.
 Visual rendering is not a requirement of this test.
+
+## Home Assistant restart acceptance result
+
+Owner-reported acceptance on both hosts, reviewed
+`b826a21b04221e0b8379b3cd85c2c6d4c3b48bc4`:
+
+- Disposable HA 2026.11.1, verified enrollment and authenticated loopback
+  API. Real show action and served revision passed. Same disposable container
+  ID, changed process start timestamp, original served revision and decreasing
+  countdown after HA restarted. Clear action and idle diagnostic passed.
+- Backup baseline: three native POSTs and three matched HTTP 2xx packets.
+  HA message served in 4.1s, positive redirected INPUT and active lease.
+  Original bridge revision and deadline preserved until HA's clear.
+- After clear: three native POSTs and three matched HTTP 2xx packets,
+  zero redirected INPUT and unchanged local delivery. Twenty hostname
+  lookups, ten while diversion was active, stable initial scope.
+- Cleanup and original bridge/enrollment preservation passed. In the 55.1s
+  read-only post-cleanup observation: six flight POSTs, eight matched HTTP 2xx
+  markers, zero other destinations. Packet markers are not distinct responses.
+
+This closes the bounded HA restart recovery gate for this installation, with
+no additional visual claim.
+
+## Next bounded acceptance: local control connection timeout and recovery
+
+The owner can run `--control-outage-test` on Backup only. It does not need an
+HA token or visual observation. The test simulates a temporary network timeout
+between the local routing controller and the temporary bridge's authenticated
+control listener; it does not simulate a whole-LAN, Wi-Fi, vendor Internet,
+VPN, DNS or HA-host link outage. No interface, route, DNS configuration or
+existing firewall rule changes are needed.
+
+The exact scoped fault is a new output chain in the randomized, disposable
+lab table. It has an accept policy and a single drop rule matching locally
+routed output on lo to the verified local control IPv4 address and only the
+temporary control port. The port is present in a kernel set for at most
+75 seconds, with automatic expiration independently of userspace. The rule
+does not match native flight traffic, the device listener, remote-origin
+control requests, unrelated ports/addresses, or SSH/VPN packets. The
+launcher checks the local route and nft batch before arming, verifies the
+independent rollback, then applies the batch once only after healthy native
+baseline and synthetic physical message delivery. The fault does not extend
+the 5-second diversion lease. Cleanup removes the entire exact lab table.
+
+The test requires real authenticated connection timeouts corroborated by the
+fault's drop counter, same live bridge and controller, disabled diversion and
+positive native bidirectional flight traffic and correlated 2xx during the
+timeout. It checks the fault remains present throughout the native
+observation window and then requires automatic expiration without deleting
+or renewing the element. After restoration, the same original message,
+revision, epoch and original monotonic deadline must remain active. A new
+device-contact timestamp plus new redirected INPUT and active lease are
+required, rather than merely reusing stale delivery evidence. Only then does
+the launcher explicitly clear, verify normal flight routing and HTTP
+success, and perform usual cleanup and a read-only post-cleanup observation.
+No vendor contents are read or stored. The isolated kernel regression uses
+invented local stand-ins and verifies control-port timeout, other port and
+address access, peer access, native traffic, automatic fault expiration and
+cleanup. The physical test remains pending until owner-run evidence.
