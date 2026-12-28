@@ -104,6 +104,17 @@ explicitly disabled. All other modes retain the existing stop hook. The
 launcher finally block and independent timer still clean the exact test scope;
 the controller's own kernel lease remains capped at five seconds.
 
+Backup's first controller-crash attempt stopped safely before routing was
+armed: Debian 12 systemd 252.39 omitted both empty stop-hook properties from
+`systemctl show --all`. The owner ran an inert sleep diagnostic and confirmed
+both properties returned the explicitly empty typed D-Bus array
+`a(sasbttttuii) 0`; all other required process metadata and SIGKILL status
+matched before and after death. The launcher now checks omitted stop hooks
+through `busctl get-property` on the exact disposable unit and rejects a
+failed, nonempty or malformed response. Missing non-hook metadata still
+fails preflight. This is a compatibility correction, not yet a physical
+controller-crash acceptance pass.
+
 After a healthy native baseline, verified synthetic message delivery, an active
 lease and active rollback timer, SIGKILL targets only the exact randomized
 temporary controller service and its children. The bridge stays running. The
