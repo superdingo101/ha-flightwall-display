@@ -21,8 +21,8 @@ jobs:
       - run: python -m pip check
       - run: PYTHONPATH=bridge python -m unittest discover -s bridge/tests -v
       - run: python -m unittest discover -s tools -p test_physical_on_demand.py -v
-      - run: python -m unittest discover -s deploy -p test_stage.py -v
-      - run: sudo /usr/bin/python3 -m unittest discover -s deploy -p test_stage.py -v
+      - run: python -m unittest discover -s deploy -p "test_*.py" -v
+      - run: sudo /usr/bin/python3 -m unittest discover -s deploy -p "test_*.py" -v
   routing-kernel:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

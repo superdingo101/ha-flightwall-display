@@ -157,28 +157,44 @@ def write_json(path, value, mode):
     write(path, (json.dumps(value, indent=2) + '\n').encode(), mode)
 
 
-def generate_pki(pki, bridge, routing, control):
+def openssl(*args):
+    return command('/usr/bin/openssl', *map(str, args), timeout=90)
+
+
+def generate_ca(pki):
     ca_key, ca_cert = pki / 'ca.key', pki / 'ca.pem'
-    key, cert, csr = bridge / 'key.pem', bridge / 'cert.pem', pki / 'server.csr'
-    ext = pki / 'server.ext'
-    def openssl(*args):
-        command('/usr/bin/openssl', *map(str, args), timeout=90)
     openssl('req', '-x509', '-newkey', 'rsa:3072', '-nodes', '-sha256', '-days', '1825',
             '-subj', '/CN=FlightWall Local CA', '-keyout', ca_key, '-out', ca_cert,
             '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0',
             '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
+    ca_key.chmod(0o600)
+    ca_cert.chmod(0o444)
+
+
+def generate_leaf(pki, bridge, control):
+    control = private_ip(control)
+    ca_key, ca_cert = pki / 'ca.key', pki / 'ca.pem'
+    key, cert, csr = bridge / 'key.pem', bridge / 'cert.pem', pki / 'server.csr'
+    ext = pki / 'server.ext'
+    # A full 365-day leaf must not outlive the signing CA. Allow one day
+    # of margin for generation time and clock differences.
+    openssl('x509', '-in', ca_cert, '-noout', '-checkend', str(366 * 86400))
     openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-subj', '/CN=FlightWall Local Bridge', '-keyout', key, '-out', csr)
     write(ext, (f'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:{control}\n').encode(), 0o600)
     openssl('x509', '-req', '-in', csr, '-CA', ca_cert, '-CAkey', ca_key,
             '-set_serial', '0x' + secrets.token_hex(16), '-days', '365', '-sha256', '-extfile', ext, '-out', cert)
     openssl('verify', '-purpose', 'sslserver', '-verify_ip', control, '-CAfile', ca_cert, cert)
     openssl('x509', '-in', cert, '-noout', '-checkend', '2592000')
-    openssl('x509', '-in', ca_cert, '-noout', '-checkend', '31536000')
-    for path, mode in [(ca_key, 0o600), (ca_cert, 0o444), (key, 0o600), (cert, 0o444)]:
-        path.chmod(mode)
-    write(routing / 'ca.pem', ca_cert.read_bytes(), 0o444)
+    key.chmod(0o600)
+    cert.chmod(0o444)
     csr.unlink()
     ext.unlink()
+
+
+def generate_pki(pki, bridge, routing, control):
+    generate_ca(pki)
+    generate_leaf(pki, bridge, control)
+    write(routing / 'ca.pem', (pki / 'ca.pem').read_bytes(), 0o444)
 
 
 def require_separate_migration_root(root, source):

@@ -130,8 +130,9 @@ chat. A new CA means the HA entry must be reconfigured to trust the new public
 CA before it can connect. Preserving the display UUID permits the existing HA
 entry and automations to survive this trust change. A private CA is trusted only
 for this integration, not installed into the host system trust store. A
-supported leaf renewal/CA rotation command and restart acceptance remain
-necessary before general release; do not keep a certificate past its expiry.
+supported offline leaf renewal/CA rotation command is described below.
+Activation/restart acceptance is still necessary before general release; do
+not keep a certificate past its expiry.
 
 The tool also copies the exact reviewed Compose file and creates `.env` with
 only the explicit candidate version and the absolute configuration root. It
@@ -141,10 +142,115 @@ layout and verify anonymous exact-image pulls before requesting an explicitly
 authorized bounded activation with independent rollback. Do not run commands
 from this draft on a real gateway until the matching review is complete.
 
+## Certificate maintenance (offline, reviewed-source tools)
+
+The certificate files live on the gateway, **outside the container images**.
+Do not copy certificates or keys into the images or build context. The signing
+CA key is root-only and is not mounted into either service. The public CA
+stored in HA is scoped to the integration. Routine leaf renewal keeps that
+same CA and the same enrolled device, addresses, token and UUID, so no HA
+reconfiguration is required. A CA replacement changes trust and requires a
+one-time HA **Reconfigure** using the same endpoint/token and the new public
+CA PEM after the companion is started; do not delete the HA device or change
+the UUID. Compare the public CA SHA-256 fingerprint via a trusted local
+channel. Never send the key or token to GitHub or paste them in logs.
+
+The reviewed `deploy/certificates.py` and `deploy/stage.py` must be together
+in the release tools directory. The former has no third-party Python
+dependencies. The examples below describe the maintenance contract; these
+are **not instructions to start the draft companion on Backup**. Run status
+as root on the standard staged configuration:
+
+```sh
+sudo python3 deploy/certificates.py status
+```
+
+Status is read-only, including while services run. It prints public
+fingerprints, validity dates, a 30-day leaf renewal indicator and a CA rotation
+indicator (366 days remaining is the conservative cutoff for signing a new
+365-day leaf). An expired chain returns a nonzero status. Inspect status
+regularly and schedule maintenance before expiry; there is no automated
+certificate renewal timer or unattended CA rotation in this increment.
+The initial five-year CA and one-year leaf are locally generated; the
+gateway clock must be correct.
+
+### Renewal, CA rotation and recovery
+
+Before **any** mutation, arrange a maintenance window and use the forthcoming
+reviewed lifecycle/disable command to remove the companion Compose
+containers (including stopped containers) and verify native routing is
+restored. Do not manually start the containers or any lab runner during the
+operation. An ordinary Compose restart or stop alone is insufficient. Only
+the standard staged directory is supported; do not use these commands on the
+original lab root. An explicitly different standard staged location uses
+`--root /absolute/staged/path` on every command.
+
+```sh
+sudo python3 deploy/certificates.py renew
+```
+
+If the leaf has more than 30 days left, the command is an offline no-op.
+`renew --force` is available for early renewal/acceptance testing. A new
+leaf and private key are verified against the **existing** CA, IP SAN and
+key pairing. An expired leaf can be repaired provided the CA remains valid
+for the full new leaf lifetime. When the CA is nearing expiry (or expired),
+renewal refuses; an explicit trust-changing operation is required:
+
+```sh
+sudo python3 deploy/certificates.py rotate-ca --confirm-ca-change
+```
+
+This creates a fresh CA and leaf; both the bridge and controller get a
+coherent new TLS generation. It does not change HA automatically or restart
+services. After the separately authorized activation, reconfigure HA with
+`pki/ca.pem` from the **active** root. A rejected CA or expired certificate
+must not be worked around by disabling verification.
+
+Every successful mutation retains the previous generation as a private
+sibling `<root>.tls-recovery-XXXXXXXX`. The maintenance command prints
+the exact path; the directory is **not** a second installation, and its
+.env still points to the active root. Never start Compose from it. The entire
+configuration is copied/validated in a private sibling and synced, then a
+single Linux `renameat2(RENAME_EXCHANGE)` swaps the two roots atomically
+on the same filesystem. Filesystems that do not support this operation
+fail without replacing the active tree. The tool rejects links, unexpected
+layout, incorrect file ownership/modes, nested mount points, another
+container's overlapping mounts, occupied listeners and existing FlightWall
+routing tables. It holds the controller's host namespace guard and
+rechecks offline conditions immediately before exchange. Administrators must
+still serialize all Docker, filesystem and older lab operations themselves;
+this is not a lock on arbitrary root processes or Docker.
+
+If a later acceptance check fails, keep the services removed and use
+the exact printed recovery path:
+
+```sh
+sudo python3 deploy/certificates.py rollback --from-backup /var/lib/flightwall-display.tls-recovery-XXXXXXXX
+```
+
+Add `--confirm-ca-change` if the selected generation changes HA trust.
+Recovery refuses expired or mismatched certificates/keys or a different
+enrollment/scope. It restores **only** TLS material, preserving current
+Compose/version, configuration, token, and routing owner state. It also
+retains the pre-recovery generation. If a crash or failed syscall occurs at
+exchange, retain both trees; inspect the active status and public fingerprints
+before deciding which valid credential to restore. The same path may hold
+the prepared or previous generation depending on exactly when interruption
+occurred. Never assume that an interrupted command completed; no automatic
+recovery activation occurs.
+
+Both retained and active directories contain private keys and enrollment
+credentials. Keep them root-private, outside all runtime mounts, and include
+them only in appropriately protected backups. Once an actual restart and HA
+trust check succeed, securely retire unneeded recovery generations under
+the owner's backup policy. No automatic credential deletion, CA re-trust or
+container restart is performed. The supported activation/rollback lifecycle
+and on-device maintenance acceptance remain outstanding.
+
 ## Remaining work before installation
 
 - Verify stage-only migration on the target gateway after review; provide
-  documented certificate renewal, image pulls/manifest verification, activation
+  physical certificate renewal/rotation acceptance, image pulls/manifest verification, activation
   preflight, independent rollback and safe disable/uninstall.
 - Exact-head review and CI on all targets; verify anonymous candidate pulls
   by exact version/digest. Review OS image dependency and release integrity.
