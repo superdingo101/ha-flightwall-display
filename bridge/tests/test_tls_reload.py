@@ -1,0 +1,173 @@
+"""Real TLS handshakes across atomic leaf generations; no external network."""
+from pathlib import Path
+import os
+import ssl
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'deploy'))
+import stage
+import certificates
+from flightwall_bridge import tls
+
+
+def handshake(context, trust, ip, maximum=None):
+    trust.maximum_version = maximum or ssl.TLSVersion.MAXIMUM_SUPPORTED
+    si, so, ci, co = (ssl.MemoryBIO() for _ in range(4))
+    server = context.wrap_bio(si, so, server_side=True)
+    client = trust.wrap_bio(ci, co, server_hostname=ip)
+    pending = [client, server]
+    for _ in range(20):
+        for peer in pending[:]:
+            try:
+                peer.do_handshake()
+            except ssl.SSLWantReadError:
+                pass
+            else:
+                pending.remove(peer)
+        si.write(co.read())
+        ci.write(so.read())
+        if not pending:
+            return client.getpeercert(binary_form=True), (server, client, so, ci)
+    raise AssertionError('incomplete handshake')
+
+
+class HotReloadTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.pki = self.root / 'pki'
+        self.pki.mkdir()
+        self.active = self.root / 'active'
+        self.candidate = self.root / 'candidate'
+        self.ip = '192.168.56.10'
+        stage.generate_ca(self.pki)
+        for directory in (self.active, self.candidate):
+            directory.mkdir()
+            directory.chmod(0o755)
+            stage.generate_leaf(self.pki, directory, self.ip)
+        uid = patch.object(tls, 'ROOT_UID', os.getuid())
+        uid.start()
+        self.addCleanup(uid.stop)
+        self.reload = tls.ReloadableTLS(self.active, self.pki / 'ca.pem', self.ip)
+        self.trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.trust.load_verify_locations(cafile=str(self.pki / 'ca.pem'))
+
+    def peer(self, path):
+        return stage.openssl('x509', '-in', path / 'cert.pem', '-outform', 'DER')
+
+    def test_ip_handshake_new_generation_existing_session_rollback(self):
+        old = self.peer(self.active)
+        new = self.peer(self.candidate)
+        observed, (server, client, so, ci) = handshake(self.reload.listener, self.trust, self.ip)
+        self.assertEqual(observed, old)
+        certificates.exchange(self.active, self.candidate)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], new)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip,
+                                   ssl.TLSVersion.TLSv1_2)[0], new)
+        self.assertTrue(self.reload.status()['reload_ok'])
+        server.write(b'original session still works')
+        ci.write(so.read())
+        self.assertEqual(client.read(1024), b'original session still works')
+        certificates.exchange(self.active, self.candidate)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], old)
+
+    def test_bad_key_and_wrong_ip_retain_original_context(self):
+        old = self.peer(self.active)
+        (self.candidate / 'key.pem').write_bytes((self.active / 'key.pem').read_bytes())
+        certificates.exchange(self.active, self.candidate)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], old)
+        self.assertFalse(self.reload.status()['reload_ok'])
+        certificates.exchange(self.active, self.candidate)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], old)
+        self.assertTrue(self.reload.status()['reload_ok'])
+        (self.candidate / 'key.pem').unlink()
+        (self.candidate / 'cert.pem').unlink()
+        stage.generate_leaf(self.pki, self.candidate, '192.168.56.11')
+        certificates.exchange(self.active, self.candidate)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], old)
+        self.assertFalse(self.reload.status()['reload_ok'])
+
+    def test_symlink_generation_rejected(self):
+        old = self.peer(self.active)
+        self.active.rename(self.root / 'retained')
+        self.active.symlink_to(self.candidate, target_is_directory=True)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], old)
+        self.assertFalse(self.reload.status()['reload_ok'])
+
+
+class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_authenticated_new_leaf_during_active_message(self):
+        import asyncio
+        import json
+        from uuid import uuid4
+        from aiohttp.test_utils import TestClient, TestServer
+        from flightwall_bridge.server import Enrollment, make_apps
+        from flightwall_bridge.state import DisplayState
+        import renewal
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pki = root / 'pki'
+            pki.mkdir()
+            active = root / 'active'
+            candidate = root / 'candidate'
+            ip = '127.0.0.1'
+            stage.generate_ca(pki)
+            # Only this synthetic certificate fixture uses loopback; the
+            # production staging network validator remains unchanged.
+            with patch.object(stage, 'private_ip', return_value=ip):
+                for directory in (active, candidate):
+                    directory.mkdir()
+                    directory.chmod(0o755)
+                    stage.generate_leaf(pki, directory, ip)
+            with patch.object(tls, 'ROOT_UID', os.getuid()):
+                reload = tls.ReloadableTLS(active, pki / 'ca.pem', ip)
+                state = DisplayState()
+                enrollment = Enrollment(str(uuid4()), 'Synthetic', ip, 'A' * 43)
+                control, data = make_apps(enrollment, state, tls_status=reload.status)
+                trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                trust.load_verify_locations(cafile=str(pki / 'ca.pem'))
+                server = TestServer(control, host=ip)
+                await server.start_server(ssl=reload.listener)
+                try:
+                    async with TestClient(server) as ctrl, TestClient(TestServer(data, host=ip)) as device:
+                        headers = {'Authorization': 'Bearer ' + enrollment.token}
+                        base = '/v1/displays/' + enrollment.display_id
+                        async with ctrl.put(base + '/message', ssl=trust, headers=headers, json={
+                            'epoch': state.epoch, 'expected_revision': state.revision,
+                            'operation_id': str(uuid4()), 'line1': 'RENEWAL TEST',
+                            'ttl_seconds': 300,
+                        }) as response:
+                            self.assertEqual(response.status, 200)
+                        async with device.post('/v2/flights') as response:
+                            self.assertEqual(response.status, 200)
+                            body = await response.read()
+                        before = state.status()
+                        snapshot = {'bridge/bridge.json': json.dumps(
+                            {'display_id': enrollment.display_id}).encode(),
+                            'bridge/token': enrollment.token.encode()}
+                        network = {'control': ip, 'control_port': server.port}
+                        # Real fresh HTTPS check including CA, IP, leaf pin
+                        # and bearer authentication as used by host timer.
+                        self.assertEqual(await asyncio.to_thread(
+                            renewal.probe, root, network, snapshot,
+                            renewal.fingerprint(active / 'cert.pem')), before['epoch'])
+                        certificates.exchange(active, candidate)
+                        self.assertEqual(await asyncio.to_thread(
+                            renewal.probe, root, network, snapshot,
+                            renewal.fingerprint(active / 'cert.pem')), before['epoch'])
+                        async with device.post('/v2/flights') as response:
+                            self.assertEqual(await response.read(), body)
+                        after = state.status()
+                        self.assertEqual(after['epoch'], before['epoch'])
+                        self.assertEqual(after['revision'], before['revision'])
+                        self.assertEqual(after['last_served_revision'], before['last_served_revision'])
+                        self.assertEqual(after['desired_state'], 'message')
+                        self.assertLessEqual(after['remaining_seconds'], before['remaining_seconds'])
+                        self.assertGreater(after['remaining_seconds'], before['remaining_seconds'] - 10)
+                finally:
+                    await server.close()

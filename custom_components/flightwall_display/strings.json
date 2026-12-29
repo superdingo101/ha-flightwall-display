@@ -1,0 +1,104 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to a local FlightWall bridge",
+        "description": "Requires a separately installed, enrolled bridge. Use HTTPS for a private IPv4 address, or HTTP on loopback for an isolated lab. No network settings are changed. For a private HTTPS bridge, paste its public CA certificate obtained directly from your bridge administrator, never a private key.",
+        "data": {
+          "endpoint": "Bridge URL",
+          "token": "Bridge credential",
+          "ca_certificate": "Optional bridge CA certificate (PEM)"
+        }
+      },
+      "reconfigure": {
+        "title": "Update bridge connection",
+        "data": {
+          "endpoint": "Bridge URL",
+          "token": "Bridge credential",
+          "ca_certificate": "Optional bridge CA certificate (PEM)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reconnect to the local bridge",
+        "data": {
+          "endpoint": "Bridge URL",
+          "token": "Bridge credential",
+          "ca_certificate": "Optional bridge CA certificate (PEM)"
+        }
+      }
+    },
+    "error": {
+      "invalid_connection": "Enter a valid private bridge URL and credential. Plain HTTP is permitted only on loopback. An optional PEM CA must be valid and used only with HTTPS.",
+      "invalid_auth": "The bridge rejected the credential.",
+      "cannot_connect": "Unable to connect to the bridge. Check the address, TLS trust and availability.",
+      "unsupported_bridge": "The bridge API or display capability is not supported by this test version."
+    },
+    "abort": {
+      "already_configured": "This display is already configured.",
+      "unique_id_mismatch": "The bridge is enrolled with a different display.",
+      "reconfigure_successful": "Bridge connection updated.",
+      "reauth_successful": "Bridge authentication updated."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "device_contact": {
+        "name": "Device contact"
+      }
+    },
+    "sensor": {
+      "leaf_expires_at": {"name": "Server certificate expires"},
+      "ca_expires_at": {"name": "Local CA expires"},
+      "tls_health": {
+        "name": "TLS health",
+        "state": {
+          "healthy": "Healthy",
+          "renewal_due": "Renewal due",
+          "ca_rotation_due": "CA rotation due",
+          "reload_failed": "Reload failed"
+        }
+      },
+      "desired_state": {
+        "name": "Desired local state",
+        "state": {
+          "idle": "Idle",
+          "message": "Message"
+        }
+      }
+    }
+  },
+  "services": {
+    "show_message": {
+      "name": "Show local message",
+      "description": "Serve a synthetic local-only message on the next display poll. The bridge does not confirm physical rendering.",
+      "fields": {
+        "device_id": {
+          "name": "Display",
+          "description": "The enrolled local FlightWall display."
+        },
+        "line1": {
+          "name": "Message line 1",
+          "description": "1–20 ASCII letters, digits or spaces. Lowercase is automatically converted to uppercase."
+        },
+        "line2": {
+          "name": "Message line 2",
+          "description": "Optional 1–20 ASCII letters, digits or spaces. Lowercase is automatically converted to uppercase. Leave blank for no second line."
+        },
+        "duration": {
+          "name": "Duration",
+          "description": "Desired message lifetime in seconds, independent of physical delivery."
+        }
+      }
+    },
+    "clear_message": {
+      "name": "Clear local message",
+      "description": "Return the local bridge to its no-flight response. This is not a switch back to live flight tracking.",
+      "fields": {
+        "device_id": {
+          "name": "Display",
+          "description": "The enrolled local FlightWall display."
+        }
+      }
+    }
+  }
+}

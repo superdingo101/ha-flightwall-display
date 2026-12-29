@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily FlightWall local certificate renewal check
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30min
+Unit=flightwall-certificate-renewal.service
+
+[Install]
+WantedBy=timers.target

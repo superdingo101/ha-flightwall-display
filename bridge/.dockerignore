@@ -1,0 +1,10 @@
+**
+!flightwall_bridge/
+flightwall_bridge/**
+!flightwall_bridge/*.py
+!routing/
+routing/**
+!routing/*.py
+!requirements-service.txt
+!Dockerfile
+!.dockerignore
