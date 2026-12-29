@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -101,12 +102,48 @@ class OwnedLease(lease.NftLease):
             self._remove_owned()
 
 
+def verify_gateway(config):
+    """Validate the explicit dedicated-device topology before any routing table.
+
+    The Compose certificate service has no host network access. Put the
+    network preflight here, in the already authorized gateway controller.
+    """
+    def ip(*args):
+        return json.loads(subprocess.run([lease.IP, '-j', '-4', *args],
+                                        check=True, capture_output=True,
+                                        timeout=lease.NFT_TIMEOUT).stdout)
+
+    addresses = ip('addr', 'show')
+    ingress = [a for a in addresses if a.get('ifname') == config.interface
+               and 'UP' in a.get('flags', [])]
+    if len(ingress) != 1:
+        raise ValueError('dedicated ingress is not up')
+    infos = [i for i in ingress[0]['addr_info'] if i.get('local') == config.listener]
+    if len(infos) != 1:
+        raise ValueError('ingress address not assigned')
+    subnet = ipaddress.IPv4Network(f'{config.listener}/{infos[0]["prefixlen"]}', strict=False)
+    device, control = map(ipaddress.IPv4Address, (config.device, config.control))
+    if (device not in subnet or device in (subnet.network_address, subnet.broadcast_address)
+            or control in subnet):
+        raise ValueError('device and control LAN must be separate')
+    if not any(a.get('ifname') != config.interface and 'UP' in a.get('flags', [])
+               and any(i.get('local') == config.control for i in a.get('addr_info', []))
+               for a in addresses):
+        raise ValueError('control LAN address not assigned')
+    routes = ip('route', 'get', config.device)
+    if (len(routes) != 1 or routes[0].get('dev') != config.interface
+            or 'gateway' in routes[0]):
+        raise ValueError('device must be directly routed through dedicated ingress')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--state-dir', required=True, type=Path)
     parser.add_argument('--duration', type=int, metavar='30-1800',
                         help='optional independent finite trial lifetime in seconds')
+    parser.add_argument('--strict-gateway', action='store_true',
+                        help='validate dedicated gateway topology at startup')
     args = parser.parse_args(argv)
     if args.duration is not None and not 30 <= args.duration <= 1800:
         parser.error('trial duration must be 30-1800 seconds')
@@ -131,6 +168,8 @@ def main(argv=None):
                 info.st_mode & 0o022 or not 0 < info.st_size <= 32768):
             raise ValueError('invalid CA file')
         lease.verify_ingress(config)
+        if args.strict_gateway:
+            verify_gateway(config)
         with lease.gateway_guard():
             lease.run(config, args.duration, route=OwnedLease(config, args.state_dir),
                       stopped=lambda: stopped)

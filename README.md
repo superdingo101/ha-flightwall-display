@@ -4,7 +4,7 @@
 
 An unofficial, independent Home Assistant integration under development for repurposing TheFlightWall LED displays as local smart-home information displays, without opening the enclosure or changing the original firmware.
 
-> **Experimental development repository — not ready to install.** The laboratory alpha has completed bounded message and network recovery tests; a standard Compose trial is implemented but not yet physically accepted. No supported permanent installation or release is available. See [development status and evidence](docs/development-status.md).
+> **Experimental development repository — not ready to install.** The laboratory alpha has completed bounded message and network recovery tests; a Compose-native companion is under development and awaits physical acceptance. No supported permanent installation or release is available. See [development status and evidence](docs/development-status.md).
 
 ## Proof of concept
 
@@ -27,7 +27,7 @@ Only the FlightWall Mini has been used in the initial proof of concept. Other mo
 
 The laboratory integration communicates with a small, separately configured local bridge through an authenticated control API. The bridge serves independently authored local messages or an empty response on a separate device listener. A separate gateway controller uses short, narrowly scoped kernel leases to divert the enrolled display's matching flight requests only while a message is active. Native routing resumes for new connections after clear, expiry or controller/bridge failure. Home Assistant itself will not modify firewalls, DNS, Wi-Fi profiles or firmware. No vendor forwarding, live-flight mixing, or automatic layout switching is implemented.
 
-A standard Marketplace download alone cannot configure the underlying network routing. The planned primary companion installation is pull-only Docker Compose using tagged GitHub Container Registry images. A [bounded trial and certificate lifecycle](docs/companion-packaging.md) are implemented; permanent installation, physical trial, upgrades and removal remain acceptance gates.
+A standard Marketplace download alone cannot configure the underlying network routing. The planned primary companion installation is pull-only Docker Compose using tagged GitHub Container Registry images. The [Compose-native deployment design and candidate instructions](docs/compose-install.md) use standard Docker lifecycle commands, managed volumes and an offline certificate service. The earlier [bounded trial and host-side installer](docs/companion-packaging.md) are historical RC1 tooling, not the new installation path. Permanent installation, reboot, upgrades and removal remain acceptance gates.
 
 See the [detailed implementation and release roadmap](docs/roadmap.md), [pinned milestone tracker (#2)](https://github.com/superdingo101/ha-flightwall-display/issues/2), and [security policy](SECURITY.md). Hardware characterization is tracked in [#1](https://github.com/superdingo101/ha-flightwall-display/issues/1).
 
@@ -46,3 +46,4 @@ The draft bridge and Home Assistant runtime tests, supported lab profile, and ou
 The original code and documentation in this repository are provided under the [MIT license](LICENSE). No vendor firmware, application, credentials, private packet captures or proprietary assets are distributed.
 
 This project is not affiliated with, endorsed by, or supported by TheFlightWall or Home Assistant. Product names identify compatibility targets. The integration depends on observed device behavior, which may change with firmware updates.
+

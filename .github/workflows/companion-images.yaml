@@ -44,16 +44,25 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          for component in bridge routing; do
-            docker build --target "$component" \
+          for component in bridge routing certificates; do
+            if [[ "$component" == certificates ]]; then
+              context=deploy
+              target=()
+            else
+              context=bridge
+              target=(--target "$component")
+            fi
+            docker build "${target[@]}" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-              -t "flightwall-$component:ci" bridge
+              -t "flightwall-$component:ci" "$context"
             test "$(docker image inspect --format '{{.Architecture}}' "flightwall-$component:ci")" = "$ARCH"
           done
       - name: Exercise actual images in isolated namespaces
         run: bash tools/companion-image-smoke.sh
-      - name: Check pull-only Compose contract
+      - name: Exercise persistent Compose initialization and renewal (isolated, no routing)
+        run: bash tools/compose-service-smoke.sh
+      - name: Check legacy bounded Compose contract
         run: |
           set -euo pipefail
           FLIGHTWALL_VERSION=v0.0.0-rc.1 FLIGHTWALL_ROOT=/var/lib/flightwall-display \
@@ -161,7 +170,7 @@ jobs:
         if: github.ref_type == 'tag' && github.repository == 'superdingo101/ha-flightwall-display' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_candidate))
         run: |
           mkdir -p image-export
-          docker save flightwall-bridge:ci flightwall-routing:ci | gzip -1 > image-export/images.tar.gz
+          docker save flightwall-bridge:ci flightwall-routing:ci flightwall-certificates:ci | gzip -1 > image-export/images.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.ref_type == 'tag' && github.repository == 'superdingo101/ha-flightwall-display' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_candidate))
         with:
@@ -198,7 +207,7 @@ jobs:
           declare -A digests
           for arch in amd64 arm64; do
             docker load -i "image-export/companion-$arch/images.tar.gz"
-            for component in bridge routing; do
+            for component in bridge routing certificates; do
               local_ref="flightwall-$component:ci"
               test "$(docker image inspect --format '{{.Architecture}}' "$local_ref")" = "$arch"
               test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$local_ref")" = "$GITHUB_SHA"
@@ -214,7 +223,7 @@ jobs:
           done
           # Never update a candidate tag already present. Other failures
           # (authentication, registry outage) also halt publication.
-          for component in bridge routing; do
+          for component in bridge routing certificates; do
             ref="ghcr.io/superdingo101/flightwall-$component:$RELEASE"
             if docker buildx imagetools inspect "$ref" >/tmp/inspect 2>&1; then
               echo 'Candidate already exists; use a new reviewed rc tag'; exit 1
@@ -222,7 +231,7 @@ jobs:
               echo 'Registry lookup failed; no candidate promotion'; exit 1
             fi
           done
-          for component in bridge routing; do
+          for component in bridge routing certificates; do
             ref="ghcr.io/superdingo101/flightwall-$component:$RELEASE"
             docker buildx imagetools create -t "$ref" "${digests[$component-amd64]}" "${digests[$component-arm64]}"
             docker buildx imagetools inspect --raw "$ref" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert sorted((m["platform"]["os"],m["platform"]["architecture"]) for m in d["manifests"]) == [("linux","amd64"),("linux","arm64")]'
