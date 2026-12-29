@@ -26,12 +26,7 @@ integration does not administer the gateway.
   conntrack state and the display's own retry/cache behavior can delay
   the observed transition. No TLS interception, DNS rewriting, broad
   redirects, stored flight captures or upstream forwarding.
-- Pull-only tagged multi-architecture Compose companion, stage-only
-  fresh installation/migration, host-only private CA key, offline
-  certificate operations, automatic leaf renewal and bounded trial
-  with an independent rollback timer. These standard installation tools
-  have automated coverage; physical Compose acceptance is pending.
-  See [companion packaging](companion-packaging.md).
+- Pull-only, tagged multi-architecture Compose companion with named volumes and a network-disabled certificate service. The owner tested the rc.2 fresh and migrated Compose paths physically. See [installation](compose-install.md).
 
 ## Preserved laboratory evidence
 
@@ -61,20 +56,20 @@ test file is byte-identical, and its lease implementation and isolated
 kernel tests are retained with later service and outage extensions.
 The static acceptance and hostname design documentation are also restored.
 
-## Remaining gates
+## rc.2 physical acceptance
 
-1. Consolidated, full-diff code and security review and exact-head CI,
-   including actual HA 2026.7.4 and 2026.12.3, native amd64/arm64 companion
-   image tests and isolated routing-kernel checks. No publication from PR CI.
-2. Separately authorized explicit release-candidate tag and paired GHCR
-   manifests; verify public pullability and exact digests.
-3. Stage the standard installation on the dedicated gateway, perform a
-   bounded physical Compose trial including disposable HA trust
-   reconfiguration, message lifecycle, forced online leaf renewal during
-   an active message, rollback and native flight recovery.
-4. Develop and verify permanent enable/disable, restart/reboot, upgrade,
-   uninstall and longer soak; production HA and public release decisions
-   are separate gates.
+On the owner's arm64 gateway and FlightWall Mini, rc.2 was pulled and started using Compose. A migrated enrollment and a fresh independent enrollment both showed messages and returned to flights. The owner observed replacement, clear, expiry, graceful Compose restart, bridge stop/restart, controller SIGKILL followed by native flight recovery in approximately seven seconds, and forced leaf renewal with the CA fingerprint unchanged. A subsequent HA action worked. The original deployment and enrollment were restored after the fresh-install trial.
 
-Until these gates pass, this remains an experimental development baseline.
-Do not use it as a supported permanent installation.
+The physical renewal trial did not independently verify the message revision or original deadline. Abrupt bridge failure and control/DNS outage were tested in earlier bounded lab configurations, not repeated in the rc.2 Compose deployment. Successful API delivery does not establish physical rendering.
+
+During an overnight run the controller intermittently reported hostname scope unavailable, returning to available after about five seconds. Five and then twelve host lookups passed in short samples; root cause is unresolved. The controller is designed to fail open to normal routing on lookup or control failure.
+
+## Remaining work
+
+- Investigate the intermittent hostname warnings without assuming a cable or resolver cause.
+- Document and implement a supported CA rotation/trust-update procedure before CA expiry.
+- Verify coordinated upgrade and rollback when a compatible next version exists; do not downgrade rc.2 volumes to the different rc.1 architecture.
+- Collect longer-term and independent installation evidence; test actual device/gateway reboot only with an owner recovery plan.
+- User backup tooling is outside this project. Document volume contents, security and preservation without claiming a tested restore procedure.
+
+rc.2 is an early-access prerelease. Results above are owner-reported observations of one setup, not proof of general compatibility or stable-release readiness.
