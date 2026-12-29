@@ -1,5 +1,7 @@
 # Bounded hostname-mode physical acceptance (lab only)
 
+> Historical laboratory record: statements about pending tests describe that experiment's original checkpoint. For current rc.2 results and open limitations, see [development status](development-status.md) and [installation](compose-install.md).
+
 Based on the successful static multi-address acceptance at
 `96e52925b73290954dc21226440e670092618dfd`. The routing controller is
 byte-for-byte the reviewed PR #8 controller at
