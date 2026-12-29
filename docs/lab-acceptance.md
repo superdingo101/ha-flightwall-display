@@ -1,5 +1,7 @@
 # M2 laboratory alpha — acceptance checklist
 
+> Historical laboratory record: statements about pending tests describe that experiment's original checkpoint. For current rc.2 results and open limitations, see [development status](development-status.md) and [installation](compose-install.md).
+
 > **Historical fixed-diversion lab checklist.** The owner subsequently confirmed the visual message lifecycle; [development status](development-status.md) and [hostname physical acceptance](hostname-physical-acceptance.md) record later results. The original checklist below retains the pre-test status and earlier temporary instructions for reproducibility, not current supported installation instructions. Do not run these earlier snapshots concurrently with the standard companion; use [companion packaging](companion-packaging.md) for a separately authorized bounded trial.
 **Draft, not physically accepted.** Target Mini firmware 4.2.6 / app 5.2.0.
 This executable slice is separated from the proposed architecture review (#4).
