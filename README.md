@@ -4,7 +4,7 @@ Show Home Assistant messages on your FlightWall Mini while keeping its normal fl
 
 FlightWall Display is an independent Home Assistant integration. It works with the display's existing firmware—there's no need to open the enclosure.
 
-> **Early access:** The current release is [v0.1.0-rc.2](https://github.com/superdingo101/ha-flightwall-display/releases/tag/v0.1.0-rc.2), a prerelease.
+> **Early access:** The currently available version is a prerelease. See [releases](https://github.com/superdingo101/ha-flightwall-display/releases) for downloads and release notes.
 
 ## Features
 
