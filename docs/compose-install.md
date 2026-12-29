@@ -1,6 +1,6 @@
 # Install the Compose companion
 
-The current early-access release is **v0.1.0-rc.2**. It has been tested with a FlightWall Mini on one owner-managed gateway, but is not a stable release. The older rc.1 tag does not contain the certificate service; do not use it with these instructions. No host Python installer, systemd units, Docker socket mounts, runtime pip installs or local image builds are required.
+These instructions apply to **v0.1.0**. The companion has been tested with a FlightWall Mini on one owner-managed gateway; other setups and firmware may behave differently. The older rc.1 tag does not contain the certificate service; do not use it with these instructions. No host Python installer, systemd units, Docker socket mounts, runtime pip installs or local image builds are required.
 
 ## Requirements
 
@@ -10,7 +10,7 @@ The current early-access release is **v0.1.0-rc.2**. It has been tested with a F
 
 ## Install
 
-Download `compose.yaml` and `.env.example` from the matching [release tag](https://github.com/superdingo101/ha-flightwall-display/tree/v0.1.0-rc.2) into one directory of your choosing. Copy `.env.example` to `.env`. Set the release tag, dedicated interface, display IP, ingress gateway IP, and control LAN IP. The optional display label and ports default to safe local values; use a reserved address for each endpoint. The label is used on first enrollment. The topology is stored with the enrollment; changing it is not an ordinary image upgrade and is deliberately rejected until an explicit migration procedure exists.
+Download `compose.yaml` and `.env.example` from the matching [release tag](https://github.com/superdingo101/ha-flightwall-display/tree/v0.1.0) into one directory of your choosing. Copy `.env.example` to `.env`. Set the release tag, dedicated interface, display IP, ingress gateway IP, and control LAN IP. The optional display label and ports default to safe local values; use a reserved address for each endpoint. The label is used on first enrollment. The topology is stored with the enrollment; changing it is not an ordinary image upgrade and is deliberately rejected until an explicit migration procedure exists.
 
 ```sh
 cp .env.example .env
