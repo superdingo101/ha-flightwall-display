@@ -1,49 +1,44 @@
 # FlightWall Display
 
-<img src="custom_components/flightwall_display/brand/icon.png" alt="FlightWall Display project icon" width="96">
+An unofficial Home Assistant custom integration that displays local messages on a FlightWall Mini without modifying its firmware.
 
-An unofficial, independent Home Assistant integration under development for repurposing TheFlightWall LED displays as local smart-home information displays, without opening the enclosure or changing the original firmware.
+> **Early access:** [v0.1.0-rc.2](https://github.com/superdingo101/ha-flightwall-display/releases/tag/v0.1.0-rc.2) is a prerelease, not a stable release. Setup requires an existing dedicated Linux gateway and network administration; installing the HA integration alone is not sufficient. See [installation](docs/compose-install.md).
 
-> **Experimental development repository — not ready to install.** The laboratory alpha has completed bounded message and network recovery tests; a Compose-native companion is under development and awaits physical acceptance. No supported permanent installation or release is available. See [development status and evidence](docs/development-status.md).
+## What it does
 
-## Proof of concept
+- Show a Home Assistant message with one required and one optional line, each up to 20 ASCII letters, digits or spaces. Lowercase is converted to uppercase.
+- Clear or replace an active message, or let it expire. Duration is 10–3,600 seconds (default 60).
+- Return the display to its ordinary flight service when idle. Messages temporarily replace flight responses; they are not interspersed with or overlaid on live flights.
+- Expose message state and connection diagnostics in Home Assistant. A successful action or device poll does **not** confirm that the physical screen rendered the message.
 
-On a personally owned FlightWall Mini, a short-lived, isolated local network test delivered a modified flight data response to the stock firmware. The replacement callsign `HATEST` appeared on the physical display. The temporary network redirect was designed to be reversible.
+The owner has tested messages, replacement, clear, expiry, flight recovery, fresh setup, a graceful restart and forced server-certificate renewal on a FlightWall Mini. See [test evidence and outstanding work](docs/development-status.md). Other models and firmware versions are unverified.
 
-Later owner tests verified the fixed three-line Home Assistant profile, message replacement, two full 20-character rows, blank optional row, clear, expiry and scoped return to the stock flight service. Bounded network recovery experiments were also successful. These do **not** establish arbitrary text layout, pixel control, all firmware compatibility, or an officially supported device API.
+## Requirements
 
-## Project goals
+- A supported Home Assistant installation and a FlightWall Mini using the tested stock No Logo layout.
+- A Linux IPv4 gateway through which the display already connects, with a dedicated device-facing interface, reserved display address, separate private LAN address reachable by HA, rootful Docker Compose and nftables. The companion does not configure Wi-Fi, DHCP, IP forwarding or the firewall.
+- The gateway must remain running for local messages. The controller temporarily diverts narrowly scoped device requests only while a message is active. When idle, requests go directly to the vendor.
+- Control access must remain on a private network. Keep the bridge credential and private CA key secret.
 
-- Install as a custom integration through Home Assistant Marketplace, and support older HACS installations where verified.
-- Configure a locally reachable display bridge through a Home Assistant config flow.
-- Expose automation actions and entities for supported messages, status and display modes.
-- Display useful local information such as weather, sensor states, household schedules and notifications.
-- Preserve native aircraft tracking while idle; temporarily show authorized local messages on demand.
-- Keep message delivery local, with no requirement to expose Home Assistant to the internet or provide Home Assistant credentials to the device.
+## Install
 
-Only the FlightWall Mini has been used in the initial proof of concept. Other models and firmware versions are unverified.
+1. Follow the [Compose installation guide](docs/compose-install.md) on the gateway. It uses version-matched prebuilt images from GitHub Container Registry and persistent Docker volumes; no local image build is needed.
+2. Install the matching release of this custom integration in Home Assistant. For manual installation, copy the release's `custom_components/flightwall_display` directory into `<config>/custom_components/flightwall_display`, then restart Home Assistant. Add **FlightWall Display** under **Settings → Devices & services**. Custom-repository installation through HACS/Marketplace has not yet been independently accepted; do not assume catalog listing.
+3. Enter the bridge's private HTTPS URL, credential and public CA certificate as described in the guide. Use the action **FlightWall Display: Show local message** from Developer Tools or an automation; choose the enrolled device and enter the text and duration. Use **Clear local message** to clear it.
 
-## Architecture
+Message lifetime starts when accepted, not when the device displays it. An offline device or a missed poll can mean a short message is never shown. A delivery-poll guarantee is [planned](https://github.com/superdingo101/ha-flightwall-display/issues/2), not implemented in rc.2.
 
-The laboratory integration communicates with a small, separately configured local bridge through an authenticated control API. The bridge serves independently authored local messages or an empty response on a separate device listener. A separate gateway controller uses short, narrowly scoped kernel leases to divert the enrolled display's matching flight requests only while a message is active. Native routing resumes for new connections after clear, expiry or controller/bridge failure. Home Assistant itself will not modify firewalls, DNS, Wi-Fi profiles or firmware. No vendor forwarding, live-flight mixing, or automatic layout switching is implemented.
+## Limitations and maintenance
 
-A standard Marketplace download alone cannot configure the underlying network routing. The planned primary companion installation is pull-only Docker Compose using tagged GitHub Container Registry images. The [Compose-native deployment design and candidate instructions](docs/compose-install.md) use standard Docker lifecycle commands, managed volumes and an offline certificate service. The earlier [bounded trial and host-side installer](docs/companion-packaging.md) are historical RC1 tooling, not the new installation path. Permanent installation, reboot, upgrades and removal remain acceptance gates.
+- One enrolled display and controller per gateway. The project does not automatically configure the display's network path; compatible network topology and firewall policy are your responsibility.
+- Local messages use a fixed `HOME ASSISTANT` heading and two text rows. Graphics, colors, layout switching, automatic flight/message rotation and hybrid overlays are not implemented.
+- Live routing depends on vendor hostname resolution. If control or resolution fails, new connections fall back to normal routing; occasional hostname-scope warnings were observed during testing. Delivery and physical display are not guaranteed.
+- TLS server certificates renew automatically under a locally generated CA. The CA expires after five years; a tested CA rotation procedure is not yet available. See [certificate maintenance](docs/compose-install.md#certificate-maintenance).
+- Docker volumes contain credentials, private CA material and routing ownership state. Protect any backups you make. Ordinary `docker compose down` preserves the volumes; `down -v` destroys them. Version upgrade and rollback are not yet physically verified.
+- Initial setup, reboot recovery, long-term operation and compatibility outside the tested environment remain limited; see [status](docs/development-status.md).
 
-See the [detailed implementation and release roadmap](docs/roadmap.md), [pinned milestone tracker (#2)](https://github.com/superdingo101/ha-flightwall-display/issues/2), and [security policy](SECURITY.md). Hardware characterization is tracked in [#1](https://github.com/superdingo101/ha-flightwall-display/issues/1).
+## More information
 
-## Development
+[Installation and operation](docs/compose-install.md) · [Roadmap](docs/roadmap.md) · [Report an issue](https://github.com/superdingo101/ha-flightwall-display/issues) · [Security policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-Run the lightweight repository tests with:
-
-```sh
-python -m unittest discover -s tests -v
-```
-
-The draft bridge and Home Assistant runtime tests, supported lab profile, and outstanding physical acceptance gates are described in [the lab acceptance checklist](docs/lab-acceptance.md). Automated tests use loopback or isolated Linux networks and invented data. Earlier bounded physical acceptance is recorded in [development status](docs/development-status.md); physical acceptance of the standard Compose installation is still pending.
-
-## License and independence
-
-The original code and documentation in this repository are provided under the [MIT license](LICENSE). No vendor firmware, application, credentials, private packet captures or proprietary assets are distributed.
-
-This project is not affiliated with, endorsed by, or supported by TheFlightWall or Home Assistant. Product names identify compatibility targets. The integration depends on observed device behavior, which may change with firmware updates.
-
+This independent project is not affiliated with or endorsed by TheFlightWall or Home Assistant. Distributed under the [MIT license](LICENSE).
