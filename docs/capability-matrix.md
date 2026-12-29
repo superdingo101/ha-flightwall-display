@@ -1,5 +1,7 @@
 # Mini capability matrix — hardware research checkpoint
 
+> Historical laboratory record: statements about pending tests describe that experiment's original checkpoint. For current rc.2 results and open limitations, see [development status](development-status.md) and [installation](compose-install.md).
+
 > **Historical hardware research checkpoint (PR #4).** The matrix records the evidence available at that point. Later owner-confirmed physical HA tests established uppercase normalization, both full 20-character message rows, optional row blanking, message replacement, expiry and explicit clear; bounded on-demand network tests established native API recovery after clear/expiry and failures. See [development status](development-status.md) for the updated gate record. Rendering of other profiles/firmware, advanced capabilities and the standard Compose installation remains unverified.
 Tested device: stock FlightWall Mini firmware 4.2.6, app 5.2.0, one owner-authorized device. This is experimental; no public vendor API or other firmware/hardware compatibility is established. References: [protocol observations](protocol-observations.md), [#1](https://github.com/superdingo101/ha-flightwall-display/issues/1), [roadmap](roadmap.md). Status describes physical evidence, not a finished integration.
 
