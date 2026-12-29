@@ -1,0 +1,6 @@
+**
+!Dockerfile
+!.dockerignore
+!stage.py
+!certificates.py
+!compose_pki.py

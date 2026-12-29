@@ -221,3 +221,29 @@ class BridgeServiceTests(unittest.IsolatedAsyncioTestCase):
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
+
+
+class ComposeGatewayTests(unittest.TestCase):
+    def test_requires_direct_ingress_and_separate_lan(self):
+        from dataclasses import replace
+        cfg = replace(config(), control='192.168.0.231')
+        addresses = [
+            {'ifname': 'fwlab0', 'flags': ['UP'],
+             'addr_info': [{'local': cfg.listener, 'prefixlen': 24}]},
+            {'ifname': 'eth0', 'flags': ['UP'],
+             'addr_info': [{'local': cfg.control, 'prefixlen': 24}]},
+        ]
+        def do_check(rows, routes):
+            with patch.object(service.subprocess, 'run', side_effect=[
+                    SimpleNamespace(stdout=json.dumps(rows).encode()),
+                    SimpleNamespace(stdout=json.dumps(routes).encode())]):
+                service.verify_gateway(cfg)
+        do_check(addresses, [{'dev': 'fwlab0'}])
+        for rows, routes in (
+            (addresses[:1], [{'dev': 'fwlab0'}]),
+            (addresses, [{'dev': 'eth0'}]),
+            (addresses, [{'dev': 'fwlab0', 'gateway': '10.42.0.254'}]),
+            ([dict(addresses[0], flags=[]), addresses[1]], [{'dev': 'fwlab0'}]),
+        ):
+            with self.subTest(rows=rows, routes=routes), self.assertRaises(ValueError):
+                do_check(rows, routes)

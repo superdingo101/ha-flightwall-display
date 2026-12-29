@@ -1,5 +1,7 @@
 # Companion container packaging — draft acceptance phase
 
+> Historical RC1 bounded-trial path. For the Compose-native successor, use [the new installation design](compose-install.md). Do not run this installer for new deployments.
+
 This increment implements the long-running service entry points and builds the
 companion's two containers. It is **not yet a supported installer or release**.
 Only use the explicitly authorized bounded standard trial described below
@@ -425,3 +427,4 @@ on-device maintenance acceptance remain outstanding.
 - Bounded Compose physical acceptance with independent rollback, process kill
   recovery and documented disable/uninstall. Then explicitly approved reboot
   with local recovery access, longer soak, and production HA decision.
+

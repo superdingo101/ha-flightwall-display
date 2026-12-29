@@ -1,0 +1,78 @@
+# Persistent, pull-only deployment. Use a dedicated Linux IPv4 gateway.
+name: flightwall-display
+services:
+  certificates:
+    image: ghcr.io/superdingo101/flightwall-certificates:${FLIGHTWALL_VERSION:?Set a reviewed release version}
+    network_mode: none
+    read_only: true
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    environment:
+      FLIGHTWALL_INTERFACE: ${FLIGHTWALL_INTERFACE:?Dedicated ingress interface required}
+      FLIGHTWALL_DEVICE_IP: ${FLIGHTWALL_DEVICE_IP:?Device address required}
+      FLIGHTWALL_LISTENER_IP: ${FLIGHTWALL_LISTENER_IP:?Ingress gateway address required}
+      FLIGHTWALL_CONTROL_IP: ${FLIGHTWALL_CONTROL_IP:?Control LAN address required}
+      FLIGHTWALL_DEVICE_PORT: ${FLIGHTWALL_DEVICE_PORT:-18080}
+      FLIGHTWALL_CONTROL_PORT: ${FLIGHTWALL_CONTROL_PORT:-18081}
+      FLIGHTWALL_LABEL: ${FLIGHTWALL_LABEL:-FlightWall}
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,mode=0700
+    volumes:
+      - pki:/pki
+      - bridge-config:/bridge
+      - routing-config:/routing
+      - routing-state:/state
+    healthcheck:
+      test: ["CMD", "python", "-m", "compose_pki", "--health"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 10s
+    logging: &logs
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"
+  bridge:
+    image: ghcr.io/superdingo101/flightwall-bridge:${FLIGHTWALL_VERSION:?Set a reviewed release version}
+    network_mode: host
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    depends_on:
+      certificates:
+        condition: service_healthy
+    volumes:
+      - bridge-config:/config:ro
+    logging: *logs
+  routing:
+    image: ghcr.io/superdingo101/flightwall-routing:${FLIGHTWALL_VERSION:?Set a reviewed release version}
+    command: ["--config", "/config/routing.json", "--state-dir", "/state", "--strict-gateway"]
+    network_mode: host
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 15s
+    depends_on:
+      certificates:
+        condition: service_healthy
+      bridge:
+        condition: service_started
+    volumes:
+      - routing-config:/config:ro
+      - routing-state:/state
+    logging: *logs
+volumes:
+  pki:
+  bridge-config:
+  routing-config:
+  routing-state:
