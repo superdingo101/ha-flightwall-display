@@ -92,7 +92,7 @@
     },
     "clear_message": {
       "name": "Clear local message",
-      "description": "Return the local bridge to its no-flight response. This is not a switch back to live flight tracking.",
+      "description": "Clear the local message. With the companion's on-demand routing, new connections return to normal flight service.",
       "fields": {
         "device_id": {
           "name": "Display",
