@@ -12,6 +12,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .client import (
     BridgeClient, BridgeAuthError, BridgeError, additive_rotation_context, bridge_tls_context,
+    single_ca_context,
 )
 from .const import CONF_CA_CERTIFICATE, CONF_DISPLAY_ID, CONF_ENDPOINT, CONF_TOKEN, DOMAIN
 
@@ -93,12 +94,23 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
             except (BridgeError, HomeAssistantError, OSError, ValueError):
                 _LOGGER.warning("FlightWall CA overlap could not be adopted; retaining current trust")
             verified_leaf = None
+            verified_active_ca = None
             if (tls.get("reload_ok") is True and type(roots) is list and len(roots) == 2
-                    and roots == self.trusted_ca_sha256 and tls.get("leaf_sha256")):
-                peer = await self.client.verified_peer_leaf_sha256()
+                    and roots == self.trusted_ca_sha256 and tls.get("leaf_sha256")
+                    and tls.get("active_ca_sha256") in roots):
+                try:
+                    active_context = await self.hass.async_add_executor_job(
+                        single_ca_context, self._entry.data[CONF_ENDPOINT], self._current_ca,
+                        tls["active_ca_sha256"]
+                    )
+                    peer = await self.client.verified_peer_leaf_sha256(active_context)
+                except ValueError:
+                    peer = None
                 if peer == tls["leaf_sha256"]:
                     verified_leaf = peer
-            return {**status, "ha_verified_bridge_leaf_sha256": verified_leaf}
+                    verified_active_ca = tls["active_ca_sha256"]
+            return {**status, "ha_verified_bridge_leaf_sha256": verified_leaf,
+                    "ha_verified_active_ca_sha256": verified_active_ca}
         except BridgeAuthError as err:
             raise ConfigEntryAuthFailed("FlightWall bridge rejected credentials") from err
         except BridgeError as err:

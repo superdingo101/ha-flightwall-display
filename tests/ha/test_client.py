@@ -21,7 +21,7 @@ import pytest_socket
 
 from custom_components.flightwall_display.client import (
     BridgeClient, BridgeError, BridgeIncompatible, BridgeUnavailable, additive_rotation_context,
-    bridge_tls_context, normalize_endpoint,
+    bridge_tls_context, normalize_endpoint, single_ca_context,
 )
 from flightwall_bridge.server import Enrollment, make_apps
 
@@ -191,6 +191,11 @@ def test_automatic_rotation_only_adds_to_explicit_existing_trust(tmp_path):
     endpoint = "https://127.0.0.1:18081"
     result = additive_rotation_context(endpoint, old, old + new)
     assert len(result.get_ca_certs(binary_form=True)) == 2
+    old_hash = hashlib.sha256(ssl.PEM_cert_to_DER_cert(old)).hexdigest()
+    assert [hashlib.sha256(cert).hexdigest() for cert in
+            single_ca_context(endpoint, old + new, old_hash).get_ca_certs(binary_form=True)] == [old_hash]
+    with pytest.raises(ValueError):
+        single_ca_context(endpoint, old + new, "0" * 64)
     for current, offered in (("", old + new), (old, new), (old, old),
                              (old + new, old + new), (old, old + old),
                              (old, old + new + new)):
@@ -420,6 +425,15 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         await hass.async_block_till_done()
         assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is True
         assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] == leaf_fingerprint
+        assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] == fingerprint
+        tls["active_ca_sha256"] = next_fingerprint
+        with patch.object(entry.runtime_data.client, "verified_peer_leaf_sha256", return_value=None) as probe:
+            await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert [hashlib.sha256(cert).hexdigest() for cert in
+                probe.call_args.args[0].get_ca_certs(binary_form=True)] == [next_fingerprint]
+        assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] is None
+        tls["active_ca_sha256"] = fingerprint
         tls["leaf_sha256"] = "0" * 64
         await entry.runtime_data.async_refresh()
         await hass.async_block_till_done()

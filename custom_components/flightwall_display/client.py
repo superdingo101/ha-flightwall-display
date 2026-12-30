@@ -119,6 +119,21 @@ def additive_rotation_context(endpoint: str, current: str, offered: str) -> ssl.
     return replacement
 
 
+def single_ca_context(endpoint: str, bundle: str, fingerprint: str) -> ssl.SSLContext:
+    """Build a verified context for exactly one CA already in the bundle."""
+    full = bridge_tls_context(endpoint, bundle)
+    if full is None or type(fingerprint) is not str or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+        raise ValueError("Invalid explicit CA trust")
+    matches = [pem for pem in _CA_PEM.findall(bundle)
+               if hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest() == fingerprint]
+    if len(matches) != 1:
+        raise ValueError("Active CA is not in explicit trust")
+    selected = bridge_tls_context(endpoint, matches[0])
+    if selected is None or len(selected.get_ca_certs(binary_form=True)) != 1:
+        raise ValueError("Invalid active CA")
+    return selected
+
+
 def normalize_lines(line1, line2=None) -> tuple[str, str | None]:
     """Validate the original ASCII input, then uppercase for the unchanged bridge API."""
     # Validate before uppercasing so non-ASCII case expansions cannot bypass
@@ -195,16 +210,18 @@ class BridgeClient:
             raise ValueError("Bridge TLS verification must remain enabled")
         self._tls_context = tls_context
 
-    async def verified_peer_leaf_sha256(self) -> str | None:
+    async def verified_peer_leaf_sha256(self, tls_context: ssl.SSLContext | None = None) -> str | None:
         """Observe a fresh CA- and hostname-verified TLS handshake, without HTTP."""
-        if self._tls_context is None or not self._endpoint.startswith("https://"):
+        context = self._tls_context if tls_context is None else tls_context
+        if (context is None or not self._endpoint.startswith("https://") or
+                context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname):
             return None
         endpoint = urlsplit(self._endpoint)
         writer = None
         try:
             _, writer = await asyncio.wait_for(
                 asyncio.open_connection(endpoint.hostname, endpoint.port or 443,
-                                        ssl=self._tls_context, server_hostname=endpoint.hostname),
+                                        ssl=context, server_hostname=endpoint.hostname),
                 timeout=8,
             )
             tls = writer.get_extra_info("ssl_object")
