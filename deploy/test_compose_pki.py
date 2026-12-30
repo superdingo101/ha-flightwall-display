@@ -498,3 +498,51 @@ class ComposePkiTests(unittest.TestCase):
         self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old)
         self.assertEqual((self.routing / 'ca.pem').read_bytes(), old)
         self.assertFalse((self.pki / 'rotation-candidate/rollback.json').exists())
+
+    def test_rotation_leaf_stays_private_and_does_not_change_live_leaf(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            before = self.snapshot()
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        prepared = self.bridge / '.rotation-leaf'
+        self.assertEqual(prepared.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((prepared / 'generation/key.pem').stat().st_uid, stage.BRIDGE_UID)
+        after = self.snapshot()
+        self.assertEqual(before, {k: v for k, v in after.items()
+                                  if not k.startswith('bridge/.rotation-leaf/')})
+        with pki.locked(self.pki):
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(after, self.snapshot())
+
+    def test_rotation_leaf_requires_completed_overlap(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            before = self.snapshot()
+            with self.assertRaises(FileNotFoundError):
+                pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((self.bridge / '.rotation-leaf').exists())
+
+    def test_rotation_leaf_recovers_after_interrupted_staging(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        active = (self.bridge / 'tls/cert.pem').read_bytes()
+        original = stage.write
+
+        def interrupted(path, *args):
+            original(path, *args)
+            if path.parent.name == 'generation' and path.name == 'cert.pem':
+                raise OSError('interrupted during leaf staging')
+
+        with patch.object(stage, 'write', side_effect=interrupted):
+            with pki.locked(self.pki), self.assertRaises(OSError):
+                pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        with pki.locked(self.pki):
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), active)
+        self.assertTrue((self.bridge / '.rotation-leaf/generation/cert.pem').is_file())

@@ -387,6 +387,61 @@ def abort_rotation_overlap(pki, bridge, routing, network):
     return old
 
 
+def stage_rotation_leaf(pki, bridge, routing, network):
+    """Stage the candidate leaf privately; never exchange the active leaf.
+
+    The caller holds the certificate lock. HA and controller adoption still
+    need independent confirmation before any active certificate switch.
+    """
+    candidate = pki / 'rotation-candidate'
+    overlap = candidate / 'overlap.json'
+    rollback = candidate / 'rollback.json'
+    stage.require(not (rollback.exists() or rollback.is_symlink()), 'rollback in progress')
+    old, new = prepare_rotation(pki, bridge, routing, network, resume_overlap=True)
+    expected = json_bytes({'old_ca_sha256': hashlib.sha256(old).hexdigest(),
+                           'new_ca_sha256': hashlib.sha256(new).hexdigest()})
+    stage.require(file_bytes(overlap, 0o600) == expected, 'invalid overlap journal')
+    stage.require(all(file_bytes(path / 'ca.pem', 0o444) == old + new
+                      for path in (bridge, routing)), 'trust overlap incomplete')
+    cert = file_bytes(candidate / 'cert.pem', 0o444)
+    key = file_bytes(candidate / 'key.pem', 0o600)
+    prepared = bridge / '.rotation-leaf'
+    pending = bridge / '.rotation-leaf-pending'
+
+    def verify_generation(parent):
+        info = parent.lstat()
+        stage.require(stat.S_ISDIR(info.st_mode) and
+                      (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                      stat.S_IMODE(info.st_mode) == 0o700, 'unsafe rotation staging')
+        generation = parent / 'generation'
+        info = generation.lstat()
+        stage.require(stat.S_ISDIR(info.st_mode) and
+                      (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                      stat.S_IMODE(info.st_mode) == 0o755, 'unsafe rotation generation')
+        stage.require(file_bytes(generation / 'cert.pem', 0o444) == cert and
+                      file_bytes(generation / 'key.pem', 0o600, stage.BRIDGE_UID) == key,
+                      'rotation leaf differs from candidate')
+        verify_pair(generation / 'cert.pem', generation / 'key.pem', candidate / 'ca.pem',
+                    network['control'])
+
+    if prepared.exists() or prepared.is_symlink():
+        verify_generation(prepared)
+        remove_pending(pending)
+        return
+    remove_pending(pending)
+    pending.mkdir(mode=0o700)
+    generation = pending / 'generation'
+    generation.mkdir(mode=0o755)
+    generation.chmod(0o755)
+    stage.write(generation / 'cert.pem', cert, 0o444)
+    stage.write(generation / 'key.pem', key, 0o600)
+    os.chown(generation / 'key.pem', stage.BRIDGE_UID, stage.BRIDGE_UID)
+    verify_generation(pending)
+    sync_files(pending)
+    os.rename(pending, prepared)
+    certs.fsync_directory(bridge)
+
+
 def reconcile(pki, bridge, routing, state, network, label, *, source=None, force=False):
     for path, mode in ((pki, 0o700), (bridge, 0o755), (routing, 0o700), (state, 0o700)):
         directory(path, mode)
