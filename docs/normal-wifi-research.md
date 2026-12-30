@@ -56,7 +56,9 @@ before sending requests. No credentials, POSTs, redirects, raw response values,
 SSID lists or arbitrary endpoint scanning. Add `--scan-wifi` only during an
 explicitly authorized setup-mode experiment to request the stock Wi-Fi scan;
 the scan can temporarily use the device radio. Reports list only recognized
-schema field names/types and unknown field counts. An absent field does not
+schema field names/types, unknown field counts and list counts; the Wi-Fi scan
+allows 30 seconds. The nested configuration schema uses a fixed label allowlist
+and never prints list contents or scalar values. An absent field does not
 establish that a configuration capability is unsupported.
 
 Start in the existing configured-device state; the setup service may be
@@ -85,3 +87,40 @@ Run the isolated unit tests with:
 ```sh
 python3 -m unittest discover -s tools -p test_flightwall_discovery.py
 ```
+
+## Owner physical validation (2026-12-30)
+
+Stock Mini, firmware previously recorded as 4.2.6, app 5.2.0:
+
+| Device state | Result |
+| --- | --- |
+| Configured, app disconnected | Local HTTPS unavailable in sampled requests |
+| Configured, app directly connected | TCP 443 open six times; identity and status return HTTP 403 with setup-only error |
+| Setup AP, phone initially preferred another network | Transport unavailable |
+| Setup AP, phone airplane mode with Wi-Fi enabled | Pinned HTTPS succeeded; identity and status HTTP 200 |
+| Setup AP, stock GET Wi-Fi scan with 30-second timeout | HTTP 200; network list returned |
+| Setup AP, local GET configuration routes referenced by app | Both `/configuration` and `/v3/configuration` returned HTTP 404 |
+
+Status includes a nested `configuration` object. Its observed schema has
+`display_config`, `request_config`, and a version field. The display schema
+includes brightness, border settings, clock/date/time zone controls, display
+rotation/duration, layout templates and per-slot overrides, and metric unit
+choices. Request fields include aircraft filters, radius and tracked flight
+configuration; do not publish their values. No custom gateway, DNS, proxy or
+flight-server address was observed. The device returned an API key field,
+but its value was not disclosed or used. Analysis identified configuration
+client references that use an API key; no cloud requests were made or
+authorized by these tests.
+
+A local read of the configuration schema is **not** proof of a local write
+API. The observed 404s only establish that the tested GET requests did not
+locate these routes in the tested setup state. Do not attempt to bypass
+setup restrictions or infer write support. This closes the initial local
+read-only discovery experiment, not the normal-Wi-Fi feature.
+
+The next research gate is a device-specific authorized routing path on a normal
+LAN (with a compatible router), or a per-device DHCP gateway where supported.
+No blanket DNS redirection, broad routes to shared CDN addresses, competing
+DHCP servers, or disruptive changes to the household network. Existing
+hotspot functionality remains the tested fallback. A vendor-supported custom
+endpoint or display API would provide a simpler router-independent path.
