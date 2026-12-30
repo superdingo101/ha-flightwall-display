@@ -84,13 +84,17 @@ def bridge_tls_context(endpoint: str, ca_certificate: str = "") -> ssl.SSLContex
     if not ca_certificate.strip():
         return None
     pem = ca_certificate.strip()
-    if not endpoint.startswith("https://") or not _CA_PEM.fullmatch(pem):
-        raise ValueError("Use one PEM CA certificate with an HTTPS bridge")
+    certificates = _CA_PEM.findall(pem)
+    if (not endpoint.startswith("https://") or not 1 <= len(certificates) <= 2
+            or _CA_PEM.sub("", pem).strip()):
+        raise ValueError("Use one or two PEM CA certificates with an HTTPS bridge")
     try:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_verify_locations(cadata=pem)
-        if len(context.get_ca_certs()) != 1:
+        # Reject duplicates and non-CA certificates instead of silently
+        # accepting a smaller trust set than the user supplied.
+        if len(context.get_ca_certs()) != len(certificates):
             raise ValueError
     except (ssl.SSLError, ValueError):
         raise ValueError("Invalid bridge CA certificate") from None

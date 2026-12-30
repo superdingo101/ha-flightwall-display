@@ -190,6 +190,63 @@ def test_ca_validation(tmp_path):
     assert bridge_tls_context("https://127.0.0.1:18081", "") is None
 
 
+async def test_two_explicit_ca_roots_trust_only_their_own_servers(tmp_path):
+    certs = []
+    for name in ("old", "new", "untrusted"):
+        directory = tmp_path / name
+        directory.mkdir()
+        certs.append(_certificates(directory))
+    old_pem = certs[0][2].read_text()
+    new_pem = certs[1][2].read_text()
+    third_pem = certs[2][2].read_text()
+    client_context = bridge_tls_context("https://127.0.0.1:18081", old_pem + new_pem)
+    assert client_context.check_hostname
+    assert client_context.verify_mode == ssl.CERT_REQUIRED
+    assert len(client_context.get_ca_certs()) == 2
+    for invalid in (old_pem * 2, old_pem + new_pem + third_pem,
+                    old_pem + "garbage" + new_pem,
+                    old_pem + certs[1][0].read_text()):
+        with pytest.raises(ValueError):
+            bridge_tls_context("https://127.0.0.1:18081", invalid)
+
+    for index, (cert, key, _) in enumerate(certs):
+        server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_context.load_cert_chain(cert, key)
+        enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+        control, _ = make_apps(enrollment)
+        server = TestServer(control)
+        await server.start_server(ssl=server_context)
+        try:
+            endpoint = str(server.make_url("/"))
+            async with aiohttp.ClientSession() as session:
+                client = BridgeClient(session, endpoint, TOKEN, client_context)
+                if index < 2:
+                    assert (await client.discover())["id"] == enrollment.display_id
+                else:
+                    loop = asyncio.get_running_loop()
+                    original_handler = loop.get_exception_handler()
+                    resets = []
+
+                    def expected_reset(current_loop, ctx):
+                        if (ctx.get("message") == "Error on transport creation for incoming connection"
+                                and isinstance(ctx.get("exception"), ConnectionResetError)):
+                            resets.append(ctx["exception"])
+                        elif original_handler is not None:
+                            original_handler(current_loop, ctx)
+                        else:
+                            current_loop.default_exception_handler(ctx)
+
+                    loop.set_exception_handler(expected_reset)
+                    try:
+                        with pytest.raises(BridgeUnavailable):
+                            await client.discover()
+                        await asyncio.sleep(0.05)
+                    finally:
+                        loop.set_exception_handler(original_handler)
+        finally:
+            await server.close()
+
+
 async def test_real_ha_https_config_flow(hass, tmp_path):
     from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
     from homeassistant.data_entry_flow import FlowResultType
