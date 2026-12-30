@@ -239,6 +239,7 @@ class BridgeClient:
             or (served is not None and (not _revision(served) or served > revision))
             or (age is not None and not _age(age))
             or type(result.get("device_online")) is not bool
+            or ("delivery_pending" in result and type(result["delivery_pending"]) is not bool)
         ):
             raise BridgeIncompatible("Invalid bridge status")
         tls = result.get("tls")
