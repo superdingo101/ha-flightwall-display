@@ -217,10 +217,17 @@ def prepare_rotation(pki, bridge, routing, network):
     The caller holds the certificate lock. This is an internal building block;
     it does not publish the candidate, update HA trust, or switch the bridge.
     """
+    def check_directory(path, mode):
+        info = path.lstat()
+        stage.require(stat.S_ISDIR(info.st_mode) and
+                      (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                      stat.S_IMODE(info.st_mode) == mode,
+                      'unsafe rotation directory')
+
     for path, mode in ((pki, 0o700), (bridge, 0o755), (routing, 0o700)):
-        directory(path, mode)
+        check_directory(path, mode)
     authority = pki / 'installation'
-    directory(authority, 0o700)
+    check_directory(authority, 0o700)
     identity = stage.strict_json(file_bytes(authority / 'identity.json', 0o600))
     stage.require(identity['network'] == network, 'network settings changed')
     _, _, token = stage.enrollment(identity['display_id'], identity['label'], identity['token'])
@@ -234,7 +241,7 @@ def prepare_rotation(pki, bridge, routing, network):
     stage.require(file_bytes(bridge / 'ca.pem', 0o444) == active and
                   file_bytes(routing / 'ca.pem', 0o444) == active,
                   'active CA copies differ')
-    directory(bridge / 'tls', 0o755)
+    check_directory(bridge / 'tls', 0o755)
     file_bytes(bridge / 'tls/cert.pem', 0o444)
     file_bytes(bridge / 'tls/key.pem', 0o600, stage.BRIDGE_UID)
     verify_pair(bridge / 'tls/cert.pem', bridge / 'tls/key.pem',
@@ -245,7 +252,7 @@ def prepare_rotation(pki, bridge, routing, network):
     candidate = pki / 'rotation-candidate'
     pending = pki / '.rotation-candidate-pending'
     if candidate.exists() or candidate.is_symlink():
-        directory(candidate, 0o700)
+        check_directory(candidate, 0o700)
         stage.require(file_bytes(candidate / 'binding.json', 0o600) == metadata,
                       'rotation candidate belongs to another installation')
         file_bytes(candidate / 'ca.pem', 0o444)
