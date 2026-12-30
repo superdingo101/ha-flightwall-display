@@ -235,6 +235,7 @@ async def test_rotation_offer_uses_existing_verified_connection(tmp_path):
 async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, tmp_path):
     from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
     from homeassistant.data_entry_flow import FlowResultType
+    from homeassistant.util.file import WriteError
     from custom_components.flightwall_display.const import DOMAIN
 
     cert, key, ca = _certificates(tmp_path)
@@ -274,6 +275,10 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
         # HA's Store can report a write failure only in its logs. A save that
         # returns without persisting must not advance runtime trust either.
         with patch.object(entry.runtime_data._rotation_store, "async_save", return_value=None):
+            await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        with patch.object(entry.runtime_data._rotation_store, "_async_write_data",
+                          side_effect=WriteError("simulated storage failure")):
             await entry.runtime_data.async_refresh()
         assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
         await entry.runtime_data.async_refresh()

@@ -5,7 +5,7 @@ import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CoreState, HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -90,7 +90,7 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
             roots = tls.get("trusted_ca_sha256")
             try:
                 await self._adopt_rotation_offer(status)
-            except (BridgeError, OSError, ValueError):
+            except (BridgeError, HomeAssistantError, OSError, ValueError):
                 _LOGGER.warning("FlightWall CA overlap could not be adopted; retaining current trust")
             verified_leaf = None
             if (tls.get("reload_ok") is True and type(roots) is list and len(roots) == 2
@@ -112,7 +112,11 @@ async def async_create_coordinator(hass: HomeAssistant, entry: ConfigEntry) -> F
         )
         store = Store(hass, 1, f"{DOMAIN}_rotation_{entry.entry_id}", private=True,
                       atomic_writes=True)
-        saved = await store.async_load()
+        try:
+            saved = await store.async_load()
+        except (HomeAssistantError, OSError, ValueError):
+            _LOGGER.warning("Could not load saved FlightWall rotation trust; retaining configured trust")
+            saved = None
         restored = False
         if saved is not None and context is not None:
             try:
