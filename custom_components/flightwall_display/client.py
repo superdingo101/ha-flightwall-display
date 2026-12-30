@@ -253,6 +253,13 @@ class BridgeClient:
                    for key in ("leaf_expires_at", "ca_expires_at"))
         ):
             raise BridgeIncompatible("Invalid bridge TLS diagnostics")
+        if tls and "trusted_ca_sha256" in tls:
+            fingerprints = tls["trusted_ca_sha256"]
+            if (type(fingerprints) is not list or not 1 <= len(fingerprints) <= 2
+                    or any(type(item) is not str or re.fullmatch(r"[0-9a-f]{64}", item) is None
+                           for item in fingerprints)
+                    or fingerprints != sorted(set(fingerprints))):
+                raise BridgeIncompatible("Invalid bridge TLS diagnostics")
         return result
 
     async def _mutate(self, display_id, method, fields):

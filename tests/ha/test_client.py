@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 from ipaddress import IPv4Address
 import ssl
 from uuid import uuid4
@@ -251,16 +252,23 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
     from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
     from homeassistant.data_entry_flow import FlowResultType
     from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
     from custom_components.flightwall_display.const import DOMAIN
     from flightwall_bridge.state import DisplayState
     import msgpack
 
     cert, key, ca = _certificates(tmp_path)
+    new_dir = tmp_path / 'new-ca'
+    new_dir.mkdir()
+    _, _, next_ca = _certificates(new_dir)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     enrollment = Enrollment(str(uuid4()), "TLS HA lab", "127.0.0.1", TOKEN)
     state = DisplayState()
-    control, data = make_apps(enrollment, state)
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca.read_text())).hexdigest()
+    tls = {"leaf_expires_at": 1900000000, "ca_expires_at": 1900000000,
+           "reload_ok": True, "trusted_ca_sha256": [fingerprint]}
+    control, data = make_apps(enrollment, state, tls_status=lambda: tls)
     server = TestServer(control)
     await server.start_server(ssl=context)
     try:
@@ -268,13 +276,18 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         inputs = {"endpoint": str(server.make_url("/")), "token": TOKEN, "ca_certificate": "bad"}
         invalid = await hass.config_entries.flow.async_configure(result["flow_id"], inputs)
         assert invalid["errors"] == {"base": "invalid_connection"}
-        inputs["ca_certificate"] = ca.read_text()
+        inputs["ca_certificate"] = ca.read_text() + next_ca.read_text()
         result = await hass.config_entries.flow.async_configure(result["flow_id"], inputs)
         assert result["type"] == FlowResultType.CREATE_ENTRY
         await hass.async_block_till_done()
         entry = result["result"]
         assert entry.state == ConfigEntryState.LOADED
         assert entry.data["ca_certificate"] == inputs["ca_certificate"]
+        registry = er.async_get(hass)
+        health_id = registry.async_get_entity_id("sensor", DOMAIN, f"{enrollment.display_id}_tls_health")
+        next_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_ca.read_text())).hexdigest()
+        assert hass.states.get(health_id).attributes["ha_trusted_ca_sha256"] == sorted([fingerprint, next_fingerprint])
+        assert hass.states.get(health_id).attributes["bridge_trusted_ca_sha256"] == [fingerprint]
         devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
         assert len(devices) == 1
         await hass.services.async_call(DOMAIN, "show_message", {
@@ -301,6 +314,19 @@ async def test_reject_malformed_tls_diagnostics(tls):
         client = BridgeClient(session, str(server.make_url("/")), TOKEN)
         with pytest.raises(BridgeIncompatible):
             await client.status(enrollment.display_id)
+
+
+@pytest.mark.parametrize("fingerprints", [None, [], ["abc"], ["a" * 64] * 2,
+                                          ["a" * 64, "b" * 64, "c" * 64],
+                                          ["b" * 64, "a" * 64], ["A" * 64], [True]])
+async def test_reject_malformed_ca_fingerprints(fingerprints):
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    tls = {"reload_ok": True, "leaf_expires_at": 1800000000,
+           "ca_expires_at": 1900000000, "trusted_ca_sha256": fingerprints}
+    control, _ = make_apps(enrollment, tls_status=lambda: tls)
+    async with TestServer(control) as server, aiohttp.ClientSession() as session:
+        with pytest.raises(BridgeIncompatible):
+            await BridgeClient(session, str(server.make_url("/")), TOKEN).status(enrollment.display_id)
 
 
 @pytest.mark.parametrize("pending", [None, "true", 1, [], {}])

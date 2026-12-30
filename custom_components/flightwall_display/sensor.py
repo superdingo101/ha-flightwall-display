@@ -97,3 +97,11 @@ class FlightWallTLSHealth(CoordinatorEntity[FlightWallCoordinator], SensorEntity
         if tls["leaf_expires_at"] - now <= 30 * 86400:
             return "renewal_due"
         return "healthy"
+
+    @property
+    def extra_state_attributes(self):
+        tls = self.coordinator.data.get("tls") or {}
+        return {
+            "bridge_trusted_ca_sha256": tls.get("trusted_ca_sha256"),
+            "ha_trusted_ca_sha256": self.coordinator.trusted_ca_sha256,
+        }

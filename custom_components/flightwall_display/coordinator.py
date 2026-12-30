@@ -1,5 +1,6 @@
 """Refresh sanitized status from the local bridge."""
 from datetime import timedelta
+import hashlib
 import logging
 
 from homeassistant.config_entries import ConfigEntry
@@ -22,6 +23,13 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         )
         self.client = BridgeClient(
             async_get_clientsession(hass), entry.data[CONF_ENDPOINT], entry.data[CONF_TOKEN], tls_context
+        )
+        # Only explicitly supplied local CA roots are reported. With system
+        # trust or HTTP there is no single configured local trust bundle.
+        self.trusted_ca_sha256 = (
+            sorted(hashlib.sha256(cert).hexdigest()
+                   for cert in tls_context.get_ca_certs(binary_form=True))
+            if tls_context is not None else None
         )
         self.display_id = entry.data[CONF_DISPLAY_ID]
 
