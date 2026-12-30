@@ -244,3 +244,36 @@ async def test_reject_malformed_tls_diagnostics(tls):
         client = BridgeClient(session, str(server.make_url("/")), TOKEN)
         with pytest.raises(BridgeIncompatible):
             await client.status(enrollment.display_id)
+
+
+@pytest.mark.parametrize("pending", [None, "true", 1, [], {}])
+async def test_reject_malformed_pending_delivery(pending):
+    from flightwall_bridge.state import DisplayState
+
+    class BadState(DisplayState):
+        def status(self):
+            return {**super().status(), "delivery_pending": pending}
+
+    enrollment = Enrollment(str(uuid4()), "Lab", "127.0.0.1", TOKEN)
+    control, _ = make_apps(enrollment, BadState())
+    async with TestServer(control) as server, aiohttp.ClientSession() as session:
+        client = BridgeClient(session, str(server.make_url("/")), TOKEN)
+        with pytest.raises(BridgeIncompatible):
+            await client.status(enrollment.display_id)
+
+
+async def test_legacy_status_without_pending_delivery_is_accepted():
+    from flightwall_bridge.state import DisplayState
+
+    class LegacyState(DisplayState):
+        def status(self):
+            result = super().status()
+            result.pop("delivery_pending")
+            result.pop("routing_remaining_seconds")
+            return result
+
+    enrollment = Enrollment(str(uuid4()), "Lab", "127.0.0.1", TOKEN)
+    control, _ = make_apps(enrollment, LegacyState())
+    async with TestServer(control) as server, aiohttp.ClientSession() as session:
+        client = BridgeClient(session, str(server.make_url("/")), TOKEN)
+        assert "delivery_pending" not in await client.status(enrollment.display_id)
