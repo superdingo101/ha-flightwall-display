@@ -8,6 +8,7 @@ import msgpack
 
 from flightwall_bridge.server import Enrollment, make_apps, DEVICE_LIMIT
 from flightwall_bridge.state import DisplayState
+from routing.lease import lease_for
 
 
 class ServerTests(unittest.IsolatedAsyncioTestCase):
@@ -89,6 +90,18 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         async with self.data.post("/v2/flights?unexpected=yes") as response:
             self.assertEqual(response.status, 400)
 
+    async def test_late_device_poll_remains_routable_then_expires(self):
+        await self.call("PUT", self.path + "/message", 200, headers=self.headers, json=self.body())
+        self.now += 10
+        pending = await self.call("GET", self.path, 200, headers=self.headers)
+        self.assertEqual(pending["remaining_seconds"], 0)
+        self.assertTrue(pending["delivery_pending"])
+        self.assertGreater(lease_for(pending, self.enrollment.display_id, 0), 0)
+        self.assertEqual((await self.poll())["f"][0]["orig"], "ABCDEFGHIJKLMNOPQRST")
+        status = await self.call("GET", self.path, 200, headers=self.headers)
+        self.assertEqual(status["desired_state"], "idle")
+        self.assertEqual(lease_for(status, self.enrollment.display_id, 0), 0)
+
     async def test_unrelated_source_even_with_forged_header(self):
         control, data = make_apps(Enrollment(str(uuid4()), "Other", "127.0.0.2", "b" * 43))
         async with TestClient(TestServer(data)) as stranger:
@@ -118,3 +131,4 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         index = next(i for i, r in enumerate(results) if r[0] == 200)
         self.assertEqual(await submit((body1, body2)[index]), results[index])
         self.assertEqual(self.state.revision, 1)
+
