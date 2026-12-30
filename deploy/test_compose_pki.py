@@ -719,11 +719,12 @@ class ComposePkiTests(unittest.TestCase):
             with pki.locked(self.pki), self.assertRaises(OSError):
                 pki.switch_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
         (self.pki / 'rotation-candidate/ca.key').unlink()
-        before = self.snapshot()
-        with self.assertRaises(FileNotFoundError):
-            self.run_setup()
+        self.run_setup()
         self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
-        self.assertEqual(before, self.snapshot())
+        old_ca = (self.pki / 'installation/ca.pem').read_bytes()
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old_ca)
+        self.assertEqual((self.routing / 'ca.pem').read_bytes(), old_ca)
+        self.assertFalse((self.pki / 'rotation-candidate/switch.json').exists())
 
     def test_abort_leaf_switch_restores_old_leaf_and_trust(self):
         self.run_setup()

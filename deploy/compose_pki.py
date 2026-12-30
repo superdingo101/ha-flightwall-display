@@ -646,7 +646,15 @@ def reconcile(pki, bridge, routing, state, network, label, *, source=None, force
             switch_pending = False
         elif switch_pending:
             stage.require(not force, 'finish rotation before forcing renewal')
-            ca = resume_rotation_leaf_switch(pki, bridge, routing, network)
+            try:
+                ca = resume_rotation_leaf_switch(pki, bridge, routing, network)
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                # Complete a rollback only when both journaled leaves and the
+                # original current-time-valid leaf can be independently proved.
+                ca = abort_rotation_leaf_switch(pki, bridge, routing, network)
+                switch_pending = False
+                print('Certificate switch incomplete; previous leaf and trust restored.',
+                      file=sys.stderr, flush=True)
         elif rollback.exists() or rollback.is_symlink():
             ca = abort_rotation_overlap(pki, bridge, routing, network)
         elif marker.exists() or marker.is_symlink():
