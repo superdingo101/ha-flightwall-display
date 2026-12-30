@@ -408,6 +408,69 @@ def abort_rotation_overlap(pki, bridge, routing, network):
     return old
 
 
+def discard_aborted_rotation(pki, bridge, routing, network):
+    """Discard only an inactive, installation-bound candidate under the lock.
+
+    This internal primitive does not abort an overlap or switch, and never
+    changes the active CA or leaf. The candidate is atomically moved to the
+    existing generation scratch path so an interrupted deletion can be
+    cleaned by the next prepare_rotation call.
+    """
+    candidate = pki / 'rotation-candidate'
+    markers = ('overlap.json', 'rollback.json', 'switch.json', 'switch-rollback.json')
+    stage.require(not any((candidate / name).exists() or (candidate / name).is_symlink()
+                          for name in markers), 'finish rotation transition before discard')
+    old, _ = prepare_rotation(pki, bridge, routing, network, for_abort=True,
+                              validate_only=True)
+    authority = pki / 'installation'
+    file_bytes(authority / 'ca.key', 0o600)
+    verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
+    verify_pair(bridge / 'tls/cert.pem', bridge / 'tls/key.pem', authority / 'ca.pem',
+                network['control'])
+    stage.require(all(file_bytes(path / 'ca.pem', 0o444) == old
+                      for path in (bridge, routing)), 'old trust must be active')
+    required = {'binding.json', 'ca.pem', 'ca.key', 'cert.pem', 'key.pem'}
+    children = {child.name for child in candidate.iterdir()}
+    stage.require(required <= children, 'incomplete candidate cannot be discarded')
+    for name, mode in (('binding.json', 0o600), ('ca.pem', 0o444), ('ca.key', 0o600),
+                       ('cert.pem', 0o444), ('key.pem', 0o600)):
+        file_bytes(candidate / name, mode)
+    for name in children - required:
+        match = re.fullmatch(r'used-controller-([0-9a-f]{64})\.json', name)
+        stage.require(match is not None and file_bytes(candidate / name, 0o600) ==
+                      json_bytes({'nonce': match.group(1)}), 'unexpected candidate contents')
+
+    prepared = bridge / '.rotation-leaf'
+    if prepared.exists() or prepared.is_symlink():
+        info = prepared.lstat()
+        stage.require(stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid) ==
+                      (ROOT_UID, ROOT_UID) and stat.S_IMODE(info.st_mode) == 0o700 and
+                      {child.name for child in prepared.iterdir()} == {'generation'},
+                      'unsafe rotation staging')
+        generation = prepared / 'generation'
+        info = generation.lstat()
+        stage.require(stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid) ==
+                      (ROOT_UID, ROOT_UID) and stat.S_IMODE(info.st_mode) == 0o755 and
+                      {child.name for child in generation.iterdir()} == {'cert.pem', 'key.pem'},
+                      'unsafe staged generation')
+        stage.require(file_bytes(generation / 'cert.pem', 0o444) ==
+                      file_bytes(candidate / 'cert.pem', 0o444), 'staged leaf differs')
+        file_bytes(generation / 'key.pem', 0o600, stage.BRIDGE_UID)
+        verify_pair(generation / 'cert.pem', generation / 'key.pem', candidate / 'ca.pem',
+                    network['control'], check_time=False)
+    leaf_pending = bridge / '.rotation-leaf-pending'
+    remove_pending(leaf_pending)
+    if prepared.exists():
+        os.rename(prepared, leaf_pending)
+        certs.fsync_directory(bridge)
+        remove_pending(leaf_pending)
+    pending = pki / '.rotation-candidate-pending'
+    remove_pending(pending)
+    os.rename(candidate, pending)
+    certs.fsync_directory(pki)
+    remove_pending(pending)
+
+
 def stage_rotation_leaf(pki, bridge, routing, network, *, validate_only=False):
     """Stage the candidate leaf privately; never exchange the active leaf.
 

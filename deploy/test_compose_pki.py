@@ -161,6 +161,131 @@ class ComposePkiTests(unittest.TestCase):
             pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
         self.assertEqual(after, self.snapshot())
 
+    def test_discard_aborted_candidate_allows_new_rotation(self):
+        self.run_setup()
+        original = self.snapshot()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            old_candidate = (self.pki / 'rotation-candidate/ca.pem').read_bytes()
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertFalse((self.pki / 'rotation-candidate').exists())
+        self.assertFalse((self.bridge / '.rotation-leaf').exists())
+        self.assertEqual(original, self.snapshot())
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertNotEqual((self.pki / 'rotation-candidate/ca.pem').read_bytes(), old_candidate)
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), original['bridge/ca.pem'])
+        self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), original['bridge/tls/cert.pem'])
+
+    def test_discard_refuses_active_or_unexpected_candidate(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            before = self.snapshot()
+            with self.assertRaises(ValueError):
+                pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+            self.assertEqual(before, self.snapshot())
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            (self.pki / 'rotation-candidate/unexpected').write_text('keep')
+            before = self.snapshot()
+            with self.assertRaises(ValueError):
+                pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+            self.assertEqual(before, self.snapshot())
+
+    def test_discard_refuses_unexpected_staged_leaf_contents(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            (self.bridge / '.rotation-leaf/generation/unexpected').write_text('keep')
+            before = self.snapshot()
+            with self.assertRaises(ValueError):
+                pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+            self.assertEqual(before, self.snapshot())
+
+    def test_discard_rename_crash_recovers_on_next_prepare(self):
+        self.run_setup()
+        original = self.snapshot()
+        candidate = self.pki / 'rotation-candidate'
+        pending = self.pki / '.rotation-candidate-pending'
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            old_candidate = (candidate / 'ca.pem').read_bytes()
+            real_rename = os.rename
+
+            def rename_then_crash(src, dst):
+                real_rename(src, dst)
+                if Path(src) == candidate and Path(dst) == pending:
+                    raise OSError('simulated power loss')
+
+            with patch.object(pki.os, 'rename', side_effect=rename_then_crash):
+                with self.assertRaises(OSError):
+                    pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+            self.assertFalse(candidate.exists())
+            self.assertTrue(pending.is_dir())
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertFalse(pending.exists())
+        self.assertNotEqual((candidate / 'ca.pem').read_bytes(), old_candidate)
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), original['bridge/ca.pem'])
+        self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), original['bridge/tls/cert.pem'])
+
+    def test_discard_staged_leaf_rename_crash_retries(self):
+        self.run_setup()
+        original = self.snapshot()
+        prepared = self.bridge / '.rotation-leaf'
+        pending = self.bridge / '.rotation-leaf-pending'
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            real_rename = os.rename
+
+            def rename_then_crash(src, dst):
+                real_rename(src, dst)
+                if Path(src) == prepared and Path(dst) == pending:
+                    raise OSError('simulated power loss')
+
+            with patch.object(pki.os, 'rename', side_effect=rename_then_crash):
+                with self.assertRaises(OSError):
+                    pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+            self.assertFalse(prepared.exists())
+            self.assertTrue(pending.is_dir())
+            pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertFalse(pending.exists())
+        self.assertEqual(original, self.snapshot())
+
+    def test_discard_partial_staged_leaf_cleanup_retries(self):
+        self.run_setup()
+        original = self.snapshot()
+        pending = self.bridge / '.rotation-leaf-pending'
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            real_rmtree = pki.shutil.rmtree
+
+            def partially_remove(path):
+                if Path(path) == pending:
+                    (pending / 'generation/cert.pem').unlink()
+                    raise OSError('simulated power loss')
+                return real_rmtree(path)
+
+            with patch.object(pki.shutil, 'rmtree', side_effect=partially_remove):
+                with self.assertRaises(OSError):
+                    pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+            self.assertTrue(pending.is_dir())
+            pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertFalse(pending.exists())
+        self.assertEqual(original, self.snapshot())
+
     def test_rotation_candidate_retries_interrupted_generation(self):
         self.run_setup()
         before = self.snapshot()
