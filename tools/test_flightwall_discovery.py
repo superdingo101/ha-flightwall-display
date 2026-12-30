@@ -1,0 +1,62 @@
+import hashlib
+import unittest
+from unittest.mock import patch
+import argparse
+import flightwall_discovery as d
+
+class DiscoveryTests(unittest.TestCase):
+    def test_ip_scope(self):
+        for ip in ("192.168.4.1", "10.42.0.169", "172.16.0.1"):
+            self.assertEqual(d.private_ipv4(ip), ip)
+        for ip in ("8.8.8.8", "127.0.0.1", "example.org", "169.254.0.1", "::1"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                d.private_ipv4(ip)
+
+    def test_pin(self):
+        self.assertEqual(d.fingerprint(":".join(["AB"]*32)), "ab"*32)
+        with self.assertRaises(argparse.ArgumentTypeError):
+            d.fingerprint("wrong")
+
+    def test_values_never_printed(self):
+        result = d.summarize(b'{"api_key":"private-secret","ssid":"home-network","other-secret":"private-value","gateway":"192.168.1.1","networks":[{"ssid":"hidden"}]}')
+        text = str(result)
+        for secret in ("private-secret", "home-network", "other-secret", "private-value", "192.168.1.1", "hidden"):
+            self.assertNotIn(secret,text)
+        self.assertEqual(result["network_field_names"], ["gateway"])
+        self.assertEqual(result["unknown_fields"], 1)
+
+    def test_setup_only_and_size(self):
+        self.assertTrue(d.summarize(b'{"error":"softap_only"}')["setup_only"])
+        self.assertEqual(d.summarize(b'x'*(d.MAX_BODY+1)), {"format":"body too large"})
+        self.assertEqual(d.summarize(b'not JSON'), {"format":"non-JSON"})
+
+    @patch.object(d.http.client, "HTTPSConnection")
+    def test_wrong_certificate_never_sends_request(self, factory):
+        conn = factory.return_value
+        conn.sock.getpeercert.return_value = b"other"
+        with self.assertRaises(d.PinMismatch):
+            d.probe("192.168.4.1", "0"*64, "/status")
+        conn.request.assert_not_called()
+        conn.close.assert_called_once()
+
+    @patch.object(d.http.client, "HTTPSConnection")
+    def test_verified_get_and_redirect(self, factory):
+        conn = factory.return_value
+        conn.sock.getpeercert.return_value = b"cert"
+        response = conn.getresponse.return_value
+        response.status = 302
+        result = d.probe("192.168.4.1", hashlib.sha256(b"cert").hexdigest(), "/status")
+        self.assertEqual(result, {"http":302,"redirect_followed":False})
+        self.assertEqual(conn.request.call_args.args, ("GET","/status"))
+        conn.close.assert_called_once()
+        response.read.assert_not_called()
+
+    @patch.object(d.http.client, "HTTPSConnection")
+    def test_write_endpoint_rejected(self, factory):
+        for path in ("/provision", "/reset", "/disconnect"):
+            with self.assertRaises(ValueError):
+                d.probe("192.168.4.1", "0"*64, path)
+        factory.assert_not_called()
+
+if __name__ == "__main__":
+    unittest.main()
