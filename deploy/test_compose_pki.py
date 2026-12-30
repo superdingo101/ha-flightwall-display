@@ -135,3 +135,52 @@ class ComposePkiTests(unittest.TestCase):
         self.bridge.symlink_to(self.routing)
         with self.assertRaises(ValueError):
             self.run_setup()
+
+    def test_rotation_candidate_is_private_stable_and_does_not_change_active(self):
+        self.run_setup()
+        before = self.snapshot()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        self.assertEqual(candidate.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((candidate / 'ca.key').stat().st_mode & 0o777, 0o600)
+        self.assertNotEqual((candidate / 'ca.pem').read_bytes(),
+                            (self.bridge / 'ca.pem').read_bytes())
+        self.assertEqual(before, {k: v for k, v in self.snapshot().items()
+                                  if not k.startswith('pki/rotation-candidate/')})
+        after = self.snapshot()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(after, self.snapshot())
+
+    def test_rotation_candidate_retries_interrupted_generation(self):
+        self.run_setup()
+        before = self.snapshot()
+        with patch.object(stage, 'generate_leaf', side_effect=OSError):
+            with pki.locked(self.pki), self.assertRaises(OSError):
+                pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertFalse((self.pki / 'rotation-candidate').exists())
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertTrue((self.pki / 'rotation-candidate').is_dir())
+        self.assertEqual(before, {k: v for k, v in self.snapshot().items()
+                                  if not k.startswith('pki/rotation-candidate/')})
+
+    def test_rotation_rejects_changed_active_trust_and_candidate_binding(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        binding = self.pki / 'rotation-candidate/binding.json'
+        binding.chmod(0o600)
+        binding.write_text('{}\n')
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+        (self.routing / 'ca.pem').chmod(0o444)
+        (self.routing / 'ca.pem').unlink()
+        stage.write(self.routing / 'ca.pem', b'foreign', 0o444)
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
