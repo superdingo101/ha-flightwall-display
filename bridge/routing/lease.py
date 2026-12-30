@@ -106,6 +106,17 @@ def resolve_targets(hostname):
     return public_targets(tuple(sorted(addresses)))
 
 
+def resolver_failure_category(error):
+    """Return a fixed, sanitized diagnostic; never log resolver output."""
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        return 'timeout'
+    if isinstance(error, subprocess.CalledProcessError):
+        return 'lookup failed'
+    if isinstance(error, (ValueError, TypeError)):
+        return 'invalid result'
+    return 'resolver unavailable'
+
+
 class DnsScope:
     """Fresh, validated address snapshot; never retain the previous set on failure."""
 
@@ -123,11 +134,13 @@ class DnsScope:
     def current(self):
         started = self.clock()
         if started >= self.next_refresh:
+            reason = None
             try:
                 addresses = public_targets(self.resolve(self.hostname))
                 if self.clock() - started >= DNS_TIMEOUT:
-                    raise ValueError('resolver deadline exceeded')
-            except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                    raise TimeoutError('resolver deadline exceeded')
+            except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+                reason = resolver_failure_category(error)
                 self.addresses = ()
                 self.deadline = 0
                 self.next_refresh = self.clock() + DNS_RETRY_SECONDS
@@ -135,10 +148,11 @@ class DnsScope:
                 self.addresses = tuple(sorted(addresses))
                 self.deadline = started + DNS_MAX_AGE_SECONDS
                 self.next_refresh = started + DNS_REFRESH_SECONDS
-            if self.reported != self.addresses:
-                self.reported = self.addresses
+            report = (self.addresses, reason)
+            if self.reported != report:
+                self.reported = report
                 print(f'API hostname scope available: {len(self.addresses)} public addresses'
-                      if self.addresses else 'API hostname scope unavailable; normal routing',
+                      if self.addresses else f'API hostname scope unavailable ({reason}); normal routing',
                       flush=True)
         if self.clock() >= self.deadline:
             return (), 0
