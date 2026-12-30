@@ -104,6 +104,7 @@ class HotReloadTests(unittest.TestCase):
         self.assertFalse(self.reload.status()['reload_ok'])
 
     def test_ca_overlap_switch_and_retirement(self):
+        self.assertIsNone(self.reload.rotation_bundle())
         next_pki = self.root / 'next-pki'
         next_pki.mkdir()
         stage.generate_ca(next_pki)
@@ -126,6 +127,7 @@ class HotReloadTests(unittest.TestCase):
         self.assertTrue(self.reload.status()['reload_ok'])
         self.assertEqual(self.reload.status()['trusted_ca_sha256'],
                          sorted([fingerprint(old_ca), fingerprint(new_ca)]))
+        self.assertEqual(self.reload.rotation_bundle(), (old_ca + new_ca).decode('ascii'))
         self.assertEqual(self.reload.status()['active_ca_sha256'], fingerprint(old_ca))
         self.assertEqual(self.reload.status()['leaf_sha256'], hashlib.sha256(self.peer(self.active)).hexdigest())
         certificates.exchange(self.active, next_leaf)
@@ -139,6 +141,7 @@ class HotReloadTests(unittest.TestCase):
         self.assertEqual(handshake(self.reload.listener, new_trust, self.ip)[0], self.peer(self.active))
         self.assertTrue(self.reload.status()['reload_ok'])
         self.assertEqual(self.reload.status()['trusted_ca_sha256'], [fingerprint(new_ca)])
+        self.assertIsNone(self.reload.rotation_bundle())
 
     def test_invalid_ca_change_keeps_last_valid_context(self):
         old = self.peer(self.active)
@@ -186,7 +189,8 @@ class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
                 state = DisplayState()
                 identity = json.loads((pki_dir / 'installation/identity.json').read_text())
                 enrollment = Enrollment(identity['display_id'], 'Synthetic', ip, identity['token'])
-                control, data = make_apps(enrollment, state, tls_status=reload.status)
+                control, data = make_apps(enrollment, state, tls_status=reload.status,
+                                          tls_rotation_bundle=reload.rotation_bundle)
                 server = TestServer(control, host=ip)
                 await server.start_server(ssl=reload.listener)
                 old_trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -209,6 +213,12 @@ class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
                             pki.install_rotation_overlap(pki_dir, bridge, routing, network)
                             stage.write(state_dir / 'owner-id', b'a' * 32, 0o600)
                             challenge = pki.issue_rotation_challenge(*paths, network)
+                        async with ctrl.get(base + '/rotation/ca', ssl=old_trust, headers=headers) as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual((await response.json())['ca_certificate'].encode(),
+                                             (bridge / 'ca.pem').read_bytes())
+                        async with ctrl.get(base + '/rotation/ca', ssl=old_trust) as response:
+                            self.assertEqual(response.status, 401)
                         # StatusClient uses SIGALRM and must run in its own
                         # main thread; the live bridge remains on this loop.
                         child_code = '''

@@ -90,6 +90,13 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         async with self.data.post("/v2/flights?unexpected=yes") as response:
             self.assertEqual(response.status, 400)
 
+    async def test_rotation_ca_offer_is_unavailable_over_plaintext(self):
+        control, _ = make_apps(self.enrollment, self.state,
+                               tls_rotation_bundle=lambda: "not a real certificate")
+        async with TestClient(TestServer(control)) as client:
+            async with client.get(self.path + "/rotation/ca", headers=self.headers) as response:
+                self.assertEqual(response.status, 404)
+
     async def test_late_device_poll_remains_routable_then_expires(self):
         await self.call("PUT", self.path + "/message", 200, headers=self.headers, json=self.body())
         self.now += 10

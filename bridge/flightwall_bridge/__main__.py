@@ -106,7 +106,10 @@ def load_config(path: Path, *, service=False):
 
 async def run(settings, duration):
     enrollment, control_host, control_port, device_host, device_port, tls = settings
-    control, data = make_apps(enrollment, tls_status=tls.status if isinstance(tls, ReloadableTLS) else None)
+    control, data = make_apps(
+        enrollment, tls_status=tls.status if isinstance(tls, ReloadableTLS) else None,
+        tls_rotation_bundle=tls.rotation_bundle if isinstance(tls, ReloadableTLS) else None,
+    )
     runners = [
         web.AppRunner(
             app, access_log=None, keepalive_timeout=15, auto_decompress=False,
@@ -155,3 +158,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+

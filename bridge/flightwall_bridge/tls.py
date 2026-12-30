@@ -119,4 +119,11 @@ class ReloadableTLS:
     def status(self):
         return {**self.metadata, "reload_ok": self.reload_ok}
 
+    def rotation_bundle(self):
+        """Offer only the verified active overlap, never keys or stale trust."""
+        if (not self.reload_ok or len(self.metadata.get("trusted_ca_sha256", [])) != 2
+                or not isinstance(self.ca_data, bytes) or len(self.ca_data) > 8192):
+            return None
+        return self.ca_data.decode("ascii")
+
 

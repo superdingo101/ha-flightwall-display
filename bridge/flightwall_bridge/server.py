@@ -24,6 +24,7 @@ SETTINGS = web.AppKey("settings", object)
 STATE = web.AppKey("state", DisplayState)
 ACTIVE = web.AppKey("active", list)
 TLS_STATUS = web.AppKey("tls_status", object)
+TLS_ROTATION_BUNDLE = web.AppKey("tls_rotation_bundle", object)
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,18 @@ async def _mutate(request: web.Request) -> web.Response:
     return web.json_response(receipt.as_dict())
 
 
+async def _rotation_bundle(request: web.Request) -> web.Response:
+    # Never make a trust offer over a plaintext transport, even in lab mode.
+    transport = request.transport
+    if transport is None or transport.get_extra_info("ssl_object") is None:
+        raise ControlError("not_available", 404)
+    provider = request.app.get(TLS_ROTATION_BUNDLE)
+    bundle = provider() if provider else None
+    if bundle is None:
+        raise ControlError("not_available", 404)
+    return web.json_response({"ca_certificate": bundle})
+
+
 async def _poll(request: web.Request) -> web.StreamResponse:
     enrollment = request.app[SETTINGS]
     peer = request.transport.get_extra_info("peername") if request.transport else None
@@ -209,7 +222,8 @@ async def _discard_expired(app: web.Application):
             pass
 
 
-def make_apps(enrollment: Enrollment, state: DisplayState | None = None, *, tls_status=None):
+def make_apps(enrollment: Enrollment, state: DisplayState | None = None, *, tls_status=None,
+              tls_rotation_bundle=None):
     """Create distinct apps with shared bounded state; never create a route."""
     state = state if state is not None else DisplayState()
     control = web.Application(middlewares=[_bounded, _authorize], client_max_size=CONTROL_LIMIT)
@@ -220,12 +234,16 @@ def make_apps(enrollment: Enrollment, state: DisplayState | None = None, *, tls_
         app[ACTIVE] = [0]
     if tls_status is not None:
         control[TLS_STATUS] = tls_status
+    if tls_rotation_bundle is not None:
+        control[TLS_ROTATION_BUNDLE] = tls_rotation_bundle
     control.cleanup_ctx.append(_discard_expired)
     control.router.add_get("/v1/health", _health, allow_head=False)
     control.router.add_get("/v1/displays", _displays, allow_head=False)
     base = "/v1/displays/{display_id}"
     control.router.add_get(base, _status, allow_head=False)
+    control.router.add_get(base + "/rotation/ca", _rotation_bundle, allow_head=False)
     control.router.add_put(base + "/message", _mutate)
     control.router.add_delete(base + "/message", _mutate)
     data.router.add_post("/v2/flights", _poll)
     return control, data
+
