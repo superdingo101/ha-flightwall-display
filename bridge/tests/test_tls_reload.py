@@ -217,5 +217,47 @@ class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(after['desired_state'], 'message')
                         self.assertLessEqual(after['remaining_seconds'], before['remaining_seconds'])
                         self.assertGreater(after['remaining_seconds'], before['remaining_seconds'] - 10)
+
+                        # Change the issuing root while the same HA message is
+                        # active. Fresh TLS connections must use the new leaf
+                        # without recreating the bridge or its state.
+                        next_pki, next_leaf = root / 'next-pki', root / 'next-leaf'
+                        next_pki.mkdir(mode=0o700)
+                        next_leaf.mkdir(mode=0o755)
+                        next_leaf.chmod(0o755)
+                        stage.generate_ca(next_pki)
+                        with patch.object(stage, 'private_ip', return_value=ip):
+                            stage.generate_leaf(next_pki, next_leaf, ip)
+                        ca_file = pki / 'ca.pem'
+                        old_ca, new_ca = ca_file.read_bytes(), (next_pki / 'ca.pem').read_bytes()
+                        pending = pki / 'ca-next'
+
+                        def publish_ca(data):
+                            stage.write(pending, data, 0o444)
+                            os.replace(pending, ca_file)
+
+                        publish_ca(old_ca + new_ca)
+                        overlap = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                        overlap.load_verify_locations(cadata=(old_ca + new_ca).decode())
+                        new_only = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                        new_only.load_verify_locations(cadata=new_ca.decode())
+                        close_headers = {**headers, 'Connection': 'close'}
+                        async with ctrl.get(base, ssl=overlap, headers=close_headers) as response:
+                            self.assertEqual(response.status, 200)
+                        certificates.exchange(active, next_leaf)
+                        async with ctrl.get(base, ssl=overlap, headers=close_headers) as response:
+                            self.assertEqual(response.status, 200)
+                        publish_ca(new_ca)
+                        async with ctrl.get(base, ssl=new_only, headers=close_headers) as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertTrue((await response.json())['tls']['reload_ok'])
+                        async with device.post('/v2/flights') as response:
+                            self.assertEqual(await response.read(), body)
+                        rotated = state.status()
+                        self.assertEqual(rotated['epoch'], before['epoch'])
+                        self.assertEqual(rotated['revision'], before['revision'])
+                        self.assertEqual(rotated['desired_state'], 'message')
+                        self.assertLessEqual(rotated['remaining_seconds'], before['remaining_seconds'])
+                        self.assertGreater(rotated['remaining_seconds'], 0)
                 finally:
                     await server.close()
