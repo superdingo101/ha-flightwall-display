@@ -252,6 +252,7 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
     from homeassistant.data_entry_flow import FlowResultType
     from homeassistant.util.file import WriteError
     from custom_components.flightwall_display.const import DOMAIN
+    from flightwall_bridge.state import DisplayState
 
     cert, key, ca = _certificates(tmp_path)
     replacement = tmp_path / "replacement"
@@ -269,8 +270,17 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     enrollment = Enrollment(str(uuid4()), "TLS HA rotation", "127.0.0.1", TOKEN)
-    control, _ = make_apps(enrollment, tls_status=lambda: tls,
-                           tls_rotation_bundle=lambda: offered[0])
+    state = DisplayState()
+    restart_on_offer = [False]
+
+    def offer_bundle():
+        if restart_on_offer[0]:
+            state.epoch = str(uuid4())
+            restart_on_offer[0] = False
+        return offered[0]
+
+    control, _ = make_apps(enrollment, state, tls_status=lambda: tls,
+                           tls_rotation_bundle=offer_bundle)
     server = TestServer(control)
     await server.start_server(ssl=context)
     try:
@@ -316,6 +326,9 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
         await entry.runtime_data.async_refresh()
         assert entry.runtime_data.trusted_ca_sha256 == roots
         tls["leaf_sha256"] = leaf
+        restart_on_offer[0] = True
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == roots
         await entry.runtime_data.async_refresh()
         assert entry.runtime_data.trusted_ca_sha256 == retry_roots
         assert await hass.config_entries.async_reload(entry.entry_id)
