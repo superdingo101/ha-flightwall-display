@@ -177,10 +177,37 @@ class ComposePkiTests(unittest.TestCase):
         with pki.locked(self.pki), self.assertRaises(ValueError):
             pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
         self.assertEqual(before, self.snapshot())
-        (self.routing / 'ca.pem').chmod(0o444)
         (self.routing / 'ca.pem').unlink()
         stage.write(self.routing / 'ca.pem', b'foreign', 0o444)
         before = self.snapshot()
         with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+
+    def test_rotation_resumes_after_candidate_publication(self):
+        self.run_setup()
+        original = certs.fsync_directory
+
+        def fail_after_publish(path):
+            if path == self.pki and (self.pki / 'rotation-candidate').exists():
+                raise OSError('simulated interruption after publish')
+            return original(path)
+
+        with patch.object(certs, 'fsync_directory', side_effect=fail_after_publish):
+            with pki.locked(self.pki), self.assertRaises(OSError):
+                pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        before = self.snapshot()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+
+    def test_rotation_rejects_candidate_with_mismatched_key(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        key = self.pki / 'rotation-candidate/ca.key'
+        key.write_bytes((self.pki / 'installation/ca.key').read_bytes())
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises((ValueError, OSError)):
             pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
         self.assertEqual(before, self.snapshot())
