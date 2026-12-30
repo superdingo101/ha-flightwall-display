@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import uuid
 
 import certificates as certs
@@ -28,6 +30,10 @@ import stage
 READY = Path('/tmp/flightwall-ready')
 CHECK_INTERVAL = 3600
 ROOT_UID = 0
+ROTATION_CHALLENGE = 'rotation-challenge.json'
+ROTATION_RECEIPT = 'rotation-attestation.json'
+CHALLENGE_NS = 30_000_000_000
+RECEIPT_MAX_AGE_NS = 5_000_000_000
 
 
 def configuration(env):
@@ -212,7 +218,7 @@ def leaf(bridge, authority, network, *, force=False):
 
 
 def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False, for_abort=False,
-                     resume_switch=False):
+                     resume_switch=False, validate_only=False):
     """Prepare a private candidate without changing any active trust or keys.
 
     The caller holds the certificate lock. This is an internal building block;
@@ -296,9 +302,11 @@ def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False, for
         new_ca = file_bytes(candidate / 'ca.pem', 0o444)
         accepted = (active, active + new_ca) if resume_overlap else (active,)
         stage.require(all(copy in accepted for copy in copies), 'active CA copies differ')
-        remove_pending(pending)
+        if not validate_only:
+            remove_pending(pending)
         return active, new_ca
-    stage.require(not resume_overlap and not for_abort and all(copy == active for copy in copies),
+    stage.require(not validate_only and not resume_overlap and not for_abort and
+                  all(copy == active for copy in copies),
                   'active CA copies differ')
     remove_pending(pending)
     pending.mkdir(mode=0o700)
@@ -400,7 +408,7 @@ def abort_rotation_overlap(pki, bridge, routing, network):
     return old
 
 
-def stage_rotation_leaf(pki, bridge, routing, network):
+def stage_rotation_leaf(pki, bridge, routing, network, *, validate_only=False):
     """Stage the candidate leaf privately; never exchange the active leaf.
 
     The caller holds the certificate lock. HA and controller adoption still
@@ -414,7 +422,8 @@ def stage_rotation_leaf(pki, bridge, routing, network):
     stage.require(not any(path.exists() or path.is_symlink()
                           for path in (rollback, switching, switch_rollback)),
                   'another rotation transition is in progress')
-    old, new = prepare_rotation(pki, bridge, routing, network, resume_overlap=True)
+    old, new = prepare_rotation(pki, bridge, routing, network, resume_overlap=True,
+                                validate_only=validate_only)
     expected = json_bytes({'old_ca_sha256': hashlib.sha256(old).hexdigest(),
                            'new_ca_sha256': hashlib.sha256(new).hexdigest()})
     stage.require(file_bytes(overlap, 0o600) == expected, 'invalid overlap journal')
@@ -447,8 +456,10 @@ def stage_rotation_leaf(pki, bridge, routing, network):
 
     if prepared.exists() or prepared.is_symlink():
         verify_generation(prepared)
-        remove_pending(pending)
+        if not validate_only:
+            remove_pending(pending)
         return
+    stage.require(not validate_only, 'rotation leaf has not been staged')
     remove_pending(pending)
     pending.mkdir(mode=0o700)
     generation = pending / 'generation'
@@ -461,6 +472,145 @@ def stage_rotation_leaf(pki, bridge, routing, network):
     sync_files(pending)
     os.rename(pending, prepared)
     certs.fsync_directory(bridge)
+
+
+def _certificate_sha256(path):
+    return hashlib.sha256(stage.openssl('x509', '-in', path, '-outform', 'DER')).hexdigest()
+
+
+def _rotation_boot_id():
+    value = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    stage.require(str(uuid.UUID(value)) == value, 'invalid host boot identity')
+    return value
+
+
+def _rotation_state_directory(state):
+    info = state.lstat()
+    stage.require(stat.S_ISDIR(info.st_mode) and
+                  (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                  stat.S_IMODE(info.st_mode) == 0o700, 'invalid routing state directory')
+
+
+def _rotation_challenge_expected(pki, bridge, routing, state, network, boot, *, validate_only=False):
+    _rotation_state_directory(state)
+    identity = stage.strict_json(file_bytes(pki / 'installation/identity.json', 0o600))
+    owner = file_bytes(state / 'owner-id', 0o600, limit=32).decode('ascii')
+    stage.require(re.fullmatch(r'[0-9a-f]{32}', owner) is not None, 'invalid routing ownership')
+    stage.require(type(boot) is str and str(uuid.UUID(boot)) == boot, 'invalid host boot identity')
+    stage_rotation_leaf(pki, bridge, routing, network, validate_only=validate_only)
+    old_ca = _certificate_sha256(pki / 'installation/ca.pem')
+    new_ca = _certificate_sha256(pki / 'rotation-candidate/ca.pem')
+    expected = {'version': 1, 'display_id': identity['display_id'], 'boot_id': boot,
+                'owner_id': owner, 'roots': sorted([old_ca, new_ca]),
+                'leaf_sha256': _certificate_sha256(bridge / 'tls/cert.pem'),
+                'active_ca_sha256': old_ca}
+    stage.require(old_ca != new_ca, 'rotation roots must differ')
+    return expected
+
+
+def issue_rotation_challenge(pki, bridge, routing, state, network, *, boot_id=None, now=None):
+    """Issue or resume one short-lived local controller challenge under lock.
+
+    This reports no HA adoption and does not switch an active certificate.
+    """
+    boot = _rotation_boot_id() if boot_id is None else boot_id
+    current = time.monotonic_ns() if now is None else now
+    stage.require(type(current) is int and 0 <= current <= (2**63 - 1) - CHALLENGE_NS,
+                  'invalid monotonic clock')
+    expected = _rotation_challenge_expected(pki, bridge, routing, state, network, boot)
+    path = state / ROTATION_CHALLENGE
+    pending = state / ('.' + ROTATION_CHALLENGE + '.pending')
+    if path.exists() or path.is_symlink():
+        previous = stage.strict_json(file_bytes(path, 0o600, limit=4096))
+        keys = set(expected) | {'nonce', 'created_monotonic_ns', 'expires_monotonic_ns'}
+        stage.require(type(previous) is dict and set(previous) == keys and
+                      type(previous['version']) is int and previous['version'] == 1 and
+                      type(previous['boot_id']) is str and
+                      str(uuid.UUID(previous['boot_id'])) == previous['boot_id'] and
+                      type(previous['display_id']) is str and
+                      str(uuid.UUID(previous['display_id'], version=4)) == previous['display_id'] and
+                      type(previous['owner_id']) is str and re.fullmatch(r'[0-9a-f]{32}', previous['owner_id']) and
+                      type(previous['nonce']) is str and re.fullmatch(r'[0-9a-f]{64}', previous['nonce']) and
+                      type(previous['roots']) is list and len(previous['roots']) == 2 and
+                      all(type(root) is str and re.fullmatch(r'[0-9a-f]{64}', root) for root in previous['roots']) and
+                      previous['roots'] == sorted(set(previous['roots'])) and
+                      type(previous['leaf_sha256']) is str and re.fullmatch(r'[0-9a-f]{64}', previous['leaf_sha256']) and
+                      type(previous['active_ca_sha256']) is str and previous['active_ca_sha256'] in previous['roots'] and
+                      type(previous['created_monotonic_ns']) is int and
+                      type(previous['expires_monotonic_ns']) is int and
+                      0 <= previous['created_monotonic_ns'] < previous['expires_monotonic_ns'] and
+                      previous['expires_monotonic_ns'] - previous['created_monotonic_ns'] == CHALLENGE_NS,
+                      'conflicting rotation challenge')
+        if previous['boot_id'] == boot:
+            stage.require(current >= previous['created_monotonic_ns'], 'monotonic clock moved backwards')
+            if current <= previous['expires_monotonic_ns']:
+                stage.require(all(previous[key] == value for key, value in expected.items()),
+                              'active challenge belongs to a different rotation state')
+                receipt_path = state / ROTATION_RECEIPT
+                if not (receipt_path.exists() or receipt_path.is_symlink()):
+                    return previous
+                receipt = stage.strict_json(file_bytes(receipt_path, 0o600, limit=4096))
+                stage.require(type(receipt) is dict and type(receipt.get('nonce')) is str and
+                              type(receipt.get('issued_monotonic_ns')) is int,
+                              'invalid controller evidence')
+                if receipt['nonce'] != previous['nonce'] or \
+                        0 <= current - receipt['issued_monotonic_ns'] <= RECEIPT_MAX_AGE_NS:
+                    return previous
+    request = {**expected, 'nonce': secrets.token_hex(32), 'created_monotonic_ns': current,
+               'expires_monotonic_ns': current + CHALLENGE_NS}
+    if pending.exists() or pending.is_symlink():
+        info = pending.lstat()
+        stage.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                      (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                      not stat.S_IMODE(info.st_mode) & ~0o600 and info.st_size <= 4096,
+                      'unsafe pending rotation challenge')
+        pending.unlink()
+        certs.fsync_directory(state)
+    stage.write(pending, json_bytes(request), 0o600)
+    fd = os.open(pending, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(pending, path)
+    certs.fsync_directory(state)
+    return request
+
+
+def verify_rotation_controller(pki, bridge, routing, state, network, *, boot_id=None, now=None):
+    """Validate fresh controller evidence; this is not HA adoption proof."""
+    boot = _rotation_boot_id() if boot_id is None else boot_id
+    current = time.monotonic_ns() if now is None else now
+    stage.require(type(current) is int and 0 <= current <= 2**63 - 1, 'invalid monotonic clock')
+    expected = _rotation_challenge_expected(pki, bridge, routing, state, network, boot,
+                                            validate_only=True)
+    request = stage.strict_json(file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096))
+    request_keys = set(expected) | {'nonce', 'created_monotonic_ns', 'expires_monotonic_ns'}
+    stage.require(type(request) is dict and set(request) == request_keys and
+                  type(request['version']) is int and
+                  all(request[key] == value for key, value in expected.items()) and
+                  type(request['nonce']) is str and re.fullmatch(r'[0-9a-f]{64}', request['nonce']) and
+                  type(request['created_monotonic_ns']) is int and
+                  type(request['expires_monotonic_ns']) is int and
+                  0 <= request['created_monotonic_ns'] <= current <= request['expires_monotonic_ns'] and
+                  request['expires_monotonic_ns'] - request['created_monotonic_ns'] == CHALLENGE_NS,
+                  'controller challenge is invalid or expired')
+    receipt = stage.strict_json(file_bytes(state / ROTATION_RECEIPT, 0o600, limit=4096))
+    receipt_keys = {'version', 'nonce', 'display_id', 'boot_id', 'owner_id', 'roots',
+                    'leaf_sha256', 'active_ca_sha256', 'bridge_epoch', 'issued_monotonic_ns'}
+    stage.require(type(receipt) is dict and set(receipt) == receipt_keys and
+                  type(receipt['version']) is int and
+                  all(receipt[key] == request[key] for key in
+                      ('version', 'nonce', 'display_id', 'boot_id', 'owner_id', 'roots',
+                       'leaf_sha256', 'active_ca_sha256')) and
+                  type(receipt['bridge_epoch']) is str and
+                  str(uuid.UUID(receipt['bridge_epoch'], version=4)) == receipt['bridge_epoch'] and
+                  type(receipt['issued_monotonic_ns']) is int and
+                  request['created_monotonic_ns'] <= receipt['issued_monotonic_ns'] <= current and
+                  current - receipt['issued_monotonic_ns'] <= RECEIPT_MAX_AGE_NS,
+                  'controller evidence is invalid or stale')
+    return {'nonce': request['nonce'], 'bridge_epoch': receipt['bridge_epoch'],
+            'issued_monotonic_ns': receipt['issued_monotonic_ns']}
 
 
 def switch_rotation_leaf(pki, bridge, routing, network):

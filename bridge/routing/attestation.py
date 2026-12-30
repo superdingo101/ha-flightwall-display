@@ -14,6 +14,7 @@ ROOT_UID = 0
 CHALLENGE = 'rotation-challenge.json'
 RECEIPT = 'rotation-attestation.json'
 MAX_BYTES = 4096
+MAX_CHALLENGE_NS = 60_000_000_000
 _HEX64 = re.compile(r'[0-9a-f]{64}')
 _HEX32 = re.compile(r'[0-9a-f]{32}')
 
@@ -79,8 +80,9 @@ class RotationAttestor:
         except FileNotFoundError:
             return
         request = _json(challenge_bytes)
-        keys = {'version', 'nonce', 'display_id', 'boot_id', 'roots', 'leaf_sha256',
-                'active_ca_sha256'}
+        keys = {'version', 'nonce', 'display_id', 'boot_id', 'owner_id', 'roots',
+                'leaf_sha256', 'active_ca_sha256', 'created_monotonic_ns',
+                'expires_monotonic_ns'}
         if (type(request) is not dict or set(request) != keys or type(request['version']) is not int
                 or request['version'] != 1 or type(request['nonce']) is not str
                 or _HEX64.fullmatch(request['nonce']) is None or request['display_id'] != self.display_id
@@ -91,8 +93,17 @@ class RotationAttestor:
                 or type(request['leaf_sha256']) is not str
                 or _HEX64.fullmatch(request['leaf_sha256']) is None
                 or type(request['active_ca_sha256']) is not str
-                or request['active_ca_sha256'] not in request['roots']):
+                or request['active_ca_sha256'] not in request['roots']
+                or type(request['owner_id']) is not str or _HEX32.fullmatch(request['owner_id']) is None
+                or type(request['created_monotonic_ns']) is not int
+                or type(request['expires_monotonic_ns']) is not int
+                or not 0 <= request['created_monotonic_ns'] < request['expires_monotonic_ns']
+                or request['expires_monotonic_ns'] - request['created_monotonic_ns'] > MAX_CHALLENGE_NS):
             raise ValueError('invalid rotation challenge')
+        now = self.clock()
+        if (type(now) is not int or
+                not request['created_monotonic_ns'] <= now <= request['expires_monotonic_ns']):
+            raise ValueError('expired rotation challenge')
         if request['nonce'] == self.last_nonce:
             return
         roots = sorted(hashlib.sha256(cert).hexdigest() for cert in context.get_ca_certs(binary_form=True))
@@ -105,11 +116,8 @@ class RotationAttestor:
                 or tls.get('active_ca_sha256') != request['active_ca_sha256']):
             return
         owner = _private(self.state / 'owner-id').decode('ascii')
-        if _HEX32.fullmatch(owner) is None:
+        if _HEX32.fullmatch(owner) is None or owner != request['owner_id']:
             raise ValueError('invalid routing ownership')
-        now = self.clock()
-        if type(now) is not int or now < 0:
-            raise ValueError('invalid monotonic clock')
         receipt = {'version': 1, 'nonce': request['nonce'], 'display_id': self.display_id,
                    'boot_id': self.boot_id, 'roots': roots, 'leaf_sha256': request['leaf_sha256'],
                    'active_ca_sha256': tls['active_ca_sha256'], 'bridge_epoch': status['epoch'],

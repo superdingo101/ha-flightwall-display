@@ -48,9 +48,10 @@ class RotationAttestationTests(unittest.TestCase):
         self.epoch = str(uuid4())
         self.leaf = b'synthetic verified DER bytes'
         self.request = {'version': 1, 'nonce': 'f' * 64, 'display_id': self.display,
-                        'boot_id': self.boot, 'roots': self.hashes,
+                        'boot_id': self.boot, 'owner_id': 'a' * 32, 'roots': self.hashes,
                         'leaf_sha256': hashlib.sha256(self.leaf).hexdigest(),
-                        'active_ca_sha256': self.hashes[0]}
+                        'active_ca_sha256': self.hashes[0], 'created_monotonic_ns': 100000,
+                        'expires_monotonic_ns': 200000}
         self.status = {'id': self.display, 'epoch': self.epoch,
                        'tls': {'reload_ok': True, 'trusted_ca_sha256': self.hashes,
                                'active_ca_sha256': self.hashes[0]}}
@@ -96,6 +97,9 @@ class RotationAttestationTests(unittest.TestCase):
                       {**self.request, 'display_id': str(uuid4())},
                       {**self.request, 'roots': list(reversed(self.hashes))},
                       {**self.request, 'nonce': 'A' * 64},
+                      {**self.request, 'owner_id': 'b' * 32},
+                      {**self.request, 'expires_monotonic_ns': 110000},
+                      {**self.request, 'expires_monotonic_ns': 70_000_100_000},
                       {**self.request, 'extra': True}):
             with self.subTest(value=value):
                 self.challenge(value)
@@ -122,3 +126,23 @@ class RotationAttestationTests(unittest.TestCase):
             self.proof.observe(self.status, self.context, self.leaf)
         self.assertTrue(pending.is_symlink())
         self.assertEqual(self.owner.read_text(), 'a' * 32)
+
+    def test_changed_challenge_is_not_acknowledged(self):
+        self.challenge(self.request)
+        original = attestation._private
+        reads = [0]
+
+        def changed(path):
+            data = original(path)
+            if path.name == attestation.CHALLENGE:
+                reads[0] += 1
+                if reads[0] == 2:
+                    return data + b' '
+            return data
+
+        with patch.object(attestation, '_private', side_effect=changed):
+            with self.assertRaises(ValueError):
+                self.proof.observe(self.status, self.context, self.leaf)
+        self.assertFalse((self.state / attestation.RECEIPT).exists())
+        self.proof.observe(self.status, self.context, self.leaf)
+        self.assertTrue((self.state / attestation.RECEIPT).is_file())

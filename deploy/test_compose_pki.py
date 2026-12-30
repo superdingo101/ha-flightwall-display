@@ -2,13 +2,20 @@
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import ssl
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 import certificates as certs
 import compose_pki as pki
 import stage
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bridge'))
+import flightwall_trust
+from routing import attestation
 
 
 class ComposePkiTests(unittest.TestCase):
@@ -828,3 +835,83 @@ class ComposePkiTests(unittest.TestCase):
                             pki.abort_rotation_leaf_switch(paths[0], paths[1], paths[2], self.network)
                         self.assertEqual((paths[1] / 'tls/cert.pem').read_bytes(), new_leaf)
                         self.assertFalse((paths[0] / 'rotation-candidate/switch-rollback.json').exists())
+
+    def test_controller_proof_is_fresh_bound_and_not_ha_adoption(self):
+        self.run_setup()
+        stage.write(self.state / 'owner-id', b'a' * 32, 0o600)
+        boot = str(uuid4())
+        now = 1_000_000_000
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            request = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot, now=now)
+            self.assertEqual(request, pki.issue_rotation_challenge(
+                *self.paths, self.network, boot_id=boot, now=now + 1))
+            with self.assertRaises(FileNotFoundError):
+                pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot, now=now + 1)
+        ca_bundle = (self.routing / 'ca.pem').read_bytes()
+        context = flightwall_trust.combined_context(ca_bundle)
+        leaf_der = stage.openssl('x509', '-in', self.bridge / 'tls/cert.pem', '-outform', 'DER')
+        epoch = str(uuid4())
+        status = {'id': request['display_id'], 'epoch': epoch,
+                  'tls': {'reload_ok': True, 'trusted_ca_sha256': request['roots'],
+                          'active_ca_sha256': request['active_ca_sha256']}}
+        with patch.object(attestation, 'ROOT_UID', pki.ROOT_UID):
+            reporter = attestation.RotationAttestor(self.state, request['display_id'], boot_id=boot,
+                                                    clock=lambda: now + 1_000_000_000)
+            reporter.observe(status, context, leaf_der)
+            with pki.locked(self.pki):
+                evidence = pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
+                                                          now=now + 1_000_000_001)
+                self.assertEqual(evidence['nonce'], request['nonce'])
+                self.assertEqual(evidence['bridge_epoch'], epoch)
+                with self.assertRaises(ValueError):
+                    pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
+                                                   now=now + 7_000_000_000)
+                replacement = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
+                                                           now=now + 7_000_000_000)
+                self.assertNotEqual(replacement['nonce'], request['nonce'])
+                with self.assertRaises(ValueError):
+                    pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
+                                                   now=now + 7_000_000_001)
+            reporter.clock = lambda: now + 8_000_000_000
+            reporter.observe(status, context, leaf_der)
+            with pki.locked(self.pki):
+                self.assertEqual(pki.verify_rotation_controller(
+                    *self.paths, self.network, boot_id=boot, now=now + 8_000_000_001)['nonce'],
+                    replacement['nonce'])
+
+    def test_controller_challenge_preflight_does_not_stage_on_missing_owner(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            before = self.snapshot()
+            with self.assertRaises(FileNotFoundError):
+                pki.issue_rotation_challenge(*self.paths, self.network, boot_id=str(uuid4()), now=100)
+            self.assertEqual(before, self.snapshot())
+            self.assertFalse((self.bridge / '.rotation-leaf').exists())
+            stage.write(self.state / 'owner-id', b'a' * 32, 0o600)
+            before = self.snapshot()
+            with self.assertRaises(ValueError):
+                pki.issue_rotation_challenge(*self.paths, self.network, boot_id=str(uuid4()), now=-1)
+            self.assertEqual(before, self.snapshot())
+            self.assertFalse((self.bridge / '.rotation-leaf').exists())
+
+    def test_stale_challenge_can_be_replaced_after_leaf_renewal(self):
+        self.run_setup()
+        stage.write(self.state / 'owner-id', b'a' * 32, 0o600)
+        boot = str(uuid4())
+        now = 1_000_000_000
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            first = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot, now=now)
+        self.run_setup(force=True)
+        with pki.locked(self.pki):
+            with self.assertRaises(ValueError):
+                pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot, now=now + 1)
+            second = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
+                                                  now=first['expires_monotonic_ns'] + 1)
+        self.assertNotEqual(first['nonce'], second['nonce'])
+        self.assertNotEqual(first['leaf_sha256'], second['leaf_sha256'])

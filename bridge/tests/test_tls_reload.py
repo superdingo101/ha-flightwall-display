@@ -155,7 +155,9 @@ class HotReloadTests(unittest.TestCase):
 
 class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
     async def test_journaled_ca_switch_and_abort_keep_message_state(self):
+        import asyncio
         import compose_pki as pki
+        import json
         from uuid import uuid4
         from aiohttp.test_utils import TestClient, TestServer
         from flightwall_bridge.server import Enrollment, make_apps
@@ -179,7 +181,8 @@ class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
                 old_ca = (pki_dir / 'installation/ca.pem').read_bytes()
                 reload = tls.ReloadableTLS(bridge / 'tls', bridge / 'ca.pem', ip)
                 state = DisplayState()
-                enrollment = Enrollment(str(uuid4()), 'Synthetic', ip, 'A' * 43)
+                identity = json.loads((pki_dir / 'installation/identity.json').read_text())
+                enrollment = Enrollment(identity['display_id'], 'Synthetic', ip, identity['token'])
                 control, data = make_apps(enrollment, state, tls_status=reload.status)
                 server = TestServer(control, host=ip)
                 await server.start_server(ssl=reload.listener)
@@ -201,6 +204,33 @@ class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
                         with pki.locked(pki_dir):
                             pki.prepare_rotation(pki_dir, bridge, routing, network)
                             pki.install_rotation_overlap(pki_dir, bridge, routing, network)
+                            stage.write(state_dir / 'owner-id', b'a' * 32, 0o600)
+                            challenge = pki.issue_rotation_challenge(*paths, network)
+                        # StatusClient uses SIGALRM and must run in its own
+                        # main thread; the live bridge remains on this loop.
+                        child_code = '''
+import os, sys
+from pathlib import Path
+import flightwall_trust
+from routing import attestation, lease
+flightwall_trust.ROOT_UID = os.getuid()
+attestation.ROOT_UID = os.getuid()
+state, bridge, display, port = sys.argv[1:]
+config = lease.Settings('test0', '10.99.0.42', '10.99.0.1', 18080,
+                        ('93.184.216.34',), '127.0.0.1', int(port), display,
+                        str(Path(bridge) / 'ca.pem'), (Path(bridge) / 'token').read_text().strip())
+proof = attestation.RotationAttestor(Path(state), display)
+lease.StatusClient(config, attestor=proof).read()
+'''
+                        process = await asyncio.create_subprocess_exec(
+                            sys.executable, '-c', child_code, str(state_dir), str(bridge),
+                            enrollment.display_id, str(server.port),
+                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                        _, errors = await process.communicate()
+                        self.assertEqual(process.returncode, 0, errors.decode())
+                        with pki.locked(pki_dir):
+                            self.assertEqual(pki.verify_rotation_controller(*paths, network)['nonce'],
+                                             challenge['nonce'])
                             pki.switch_rotation_leaf(pki_dir, bridge, routing, network)
                         new_ca = (pki_dir / 'rotation-candidate/ca.pem').read_bytes()
                         new_trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
