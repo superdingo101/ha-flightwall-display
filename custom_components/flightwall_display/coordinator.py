@@ -7,16 +7,19 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .client import BridgeClient, BridgeAuthError, BridgeError, bridge_tls_context
+from .client import (
+    BridgeClient, BridgeAuthError, BridgeError, additive_rotation_context, bridge_tls_context,
+)
 from .const import CONF_CA_CERTIFICATE, CONF_DISPLAY_ID, CONF_ENDPOINT, CONF_TOKEN, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class FlightWallCoordinator(DataUpdateCoordinator[dict]):
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, tls_context=None):
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry, tls_context=None, rotation_store=None):
         super().__init__(
             hass, _LOGGER, config_entry=entry, name=DOMAIN,
             update_interval=timedelta(seconds=10),
@@ -32,12 +35,59 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
             if tls_context is not None else None
         )
         self.display_id = entry.data[CONF_DISPLAY_ID]
+        self._entry = entry
+        self._rotation_store = rotation_store
+        self._current_ca = entry.data.get(CONF_CA_CERTIFICATE, "")
+
+    async def _adopt_rotation_offer(self, status):
+        """Persist an additive overlap before using it; never change entry credentials."""
+        tls = status.get("tls") or {}
+        roots = tls.get("trusted_ca_sha256")
+        if (self._rotation_store is None or self.trusted_ca_sha256 is None
+                or len(self.trusted_ca_sha256) != 1 or type(roots) is not list
+                or len(roots) != 2 or tls.get("reload_ok") is not True
+                or tls.get("active_ca_sha256") != self.trusted_ca_sha256[0]
+                or self.trusted_ca_sha256[0] not in roots):
+            return
+        snapshot = dict(self._entry.data)
+        offer = await self.client.rotation_offer(self.display_id, self._current_ca)
+        if offer is None:
+            return
+        context = await self.hass.async_add_executor_job(
+            additive_rotation_context, snapshot[CONF_ENDPOINT], self._current_ca, offer
+        )
+        fingerprints = sorted(hashlib.sha256(cert).hexdigest()
+                              for cert in context.get_ca_certs(binary_form=True))
+        if fingerprints != roots:
+            raise ValueError("rotation offer does not match bridge trust")
+        client = BridgeClient(async_get_clientsession(self.hass), snapshot[CONF_ENDPOINT],
+                              snapshot[CONF_TOKEN], context)
+        fresh = await client.status(self.display_id)
+        fresh_tls = fresh.get("tls") or {}
+        if (fresh_tls.get("reload_ok") is not True or
+                fresh_tls.get("trusted_ca_sha256") != roots or
+                fresh_tls.get("active_ca_sha256") != self.trusted_ca_sha256[0] or
+                self._entry.data != snapshot):
+            raise ValueError("rotation state changed during adoption")
+        await self._rotation_store.async_save({
+            "endpoint": snapshot[CONF_ENDPOINT], "display_id": self.display_id,
+            "base_ca": self.trusted_ca_sha256[0], "ca_certificate": offer,
+        })
+        if self._entry.data != snapshot:
+            return
+        self.client = client
+        self.trusted_ca_sha256 = fingerprints
+        self._current_ca = offer
 
     async def _async_update_data(self):
         try:
             status = await self.client.status(self.display_id)
             tls = status.get("tls") or {}
             roots = tls.get("trusted_ca_sha256")
+            try:
+                await self._adopt_rotation_offer(status)
+            except (BridgeError, OSError, ValueError):
+                _LOGGER.warning("FlightWall CA overlap could not be adopted; retaining current trust")
             verified_leaf = None
             if (tls.get("reload_ok") is True and type(roots) is list and len(roots) == 2
                     and roots == self.trusted_ca_sha256 and tls.get("leaf_sha256")):
@@ -56,7 +106,29 @@ async def async_create_coordinator(hass: HomeAssistant, entry: ConfigEntry) -> F
         context = await hass.async_add_executor_job(
             bridge_tls_context, entry.data[CONF_ENDPOINT], entry.data.get(CONF_CA_CERTIFICATE, "")
         )
-        return FlightWallCoordinator(hass, entry, context)
+        store = Store(hass, 1, f"{DOMAIN}_rotation_{entry.entry_id}", private=True)
+        saved = await store.async_load()
+        restored = False
+        if saved is not None and context is not None:
+            try:
+                roots = context.get_ca_certs(binary_form=True)
+                if (type(saved) is not dict or set(saved) !=
+                        {"endpoint", "display_id", "base_ca", "ca_certificate"} or
+                        len(roots) != 1 or saved["endpoint"] != entry.data[CONF_ENDPOINT] or
+                        saved["display_id"] != entry.data[CONF_DISPLAY_ID] or
+                        saved["base_ca"] != hashlib.sha256(roots[0]).hexdigest()):
+                    raise ValueError("saved rotation trust does not match entry")
+                context = await hass.async_add_executor_job(
+                    additive_rotation_context, entry.data[CONF_ENDPOINT],
+                    entry.data.get(CONF_CA_CERTIFICATE, ""), saved["ca_certificate"]
+                )
+                restored = True
+            except (ValueError, TypeError):
+                _LOGGER.warning("Ignoring invalid or unrelated saved FlightWall rotation trust")
+        coordinator = FlightWallCoordinator(hass, entry, context, store)
+        if restored:
+            coordinator._current_ca = saved["ca_certificate"]
+        return coordinator
     except ValueError:
         raise ConfigEntryError("Invalid bridge connection configuration") from None
 

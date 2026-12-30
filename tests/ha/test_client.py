@@ -7,6 +7,7 @@ import hashlib
 from ipaddress import IPv4Address
 import ssl
 from uuid import uuid4
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
@@ -227,6 +228,56 @@ async def test_rotation_offer_uses_existing_verified_connection(tmp_path):
                 await client.rotation_offer(enrollment.display_id, new)
             with pytest.raises(BridgeIncompatible):
                 await client.rotation_offer("../health", old)
+    finally:
+        await server.close()
+
+
+async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, tmp_path):
+    from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+    from homeassistant.data_entry_flow import FlowResultType
+    from custom_components.flightwall_display.const import DOMAIN
+
+    cert, key, ca = _certificates(tmp_path)
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    _, _, next_ca = _certificates(replacement)
+    old, new = ca.read_text(), next_ca.read_text()
+    roots = sorted(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+                   for pem in (old, new))
+    old_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(old)).hexdigest()
+    leaf = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    tls = {"leaf_expires_at": 1900000000, "ca_expires_at": 1900000000,
+           "reload_ok": True, "trusted_ca_sha256": roots,
+           "active_ca_sha256": old_fingerprint, "leaf_sha256": leaf}
+    offered = [new]  # Never accept a replacement that removes the current CA.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    enrollment = Enrollment(str(uuid4()), "TLS HA rotation", "127.0.0.1", TOKEN)
+    control, _ = make_apps(enrollment, tls_status=lambda: tls,
+                           tls_rotation_bundle=lambda: offered[0])
+    server = TestServer(control)
+    await server.start_server(ssl=context)
+    try:
+        flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+        result = await hass.config_entries.flow.async_configure(flow["flow_id"], {
+            "endpoint": str(server.make_url("/")), "token": TOKEN, "ca_certificate": old,
+        })
+        assert result["type"] == FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done()
+        entry = result["result"]
+        assert entry.state == ConfigEntryState.LOADED
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        offered[0] = old + new
+        with patch.object(entry.runtime_data._rotation_store, "async_save", side_effect=OSError):
+            await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        assert entry.data["ca_certificate"] == old
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state == ConfigEntryState.LOADED
+        assert entry.runtime_data.trusted_ca_sha256 == roots
     finally:
         await server.close()
 
