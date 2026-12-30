@@ -223,8 +223,26 @@ async def test_two_explicit_ca_roots_trust_only_their_own_servers(tmp_path):
                 if index < 2:
                     assert (await client.discover())["id"] == enrollment.display_id
                 else:
-                    with pytest.raises(BridgeUnavailable):
-                        await client.discover()
+                    loop = asyncio.get_running_loop()
+                    original_handler = loop.get_exception_handler()
+                    resets = []
+
+                    def expected_reset(current_loop, ctx):
+                        if (ctx.get("message") == "Error on transport creation for incoming connection"
+                                and isinstance(ctx.get("exception"), ConnectionResetError)):
+                            resets.append(ctx["exception"])
+                        elif original_handler is not None:
+                            original_handler(current_loop, ctx)
+                        else:
+                            current_loop.default_exception_handler(ctx)
+
+                    loop.set_exception_handler(expected_reset)
+                    try:
+                        with pytest.raises(BridgeUnavailable):
+                            await client.discover()
+                        await asyncio.sleep(0.05)
+                    finally:
+                        loop.set_exception_handler(original_handler)
         finally:
             await server.close()
 
