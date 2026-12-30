@@ -212,6 +212,23 @@ class ComposePkiTests(unittest.TestCase):
             pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
         self.assertEqual(before, self.snapshot())
 
+    def test_rotation_rejects_same_ca_with_different_pem_format(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        old_ca = (self.pki / 'installation/ca.pem').read_bytes()
+        (candidate / 'ca.pem').unlink()
+        stage.write(candidate / 'ca.pem', old_ca.replace(b'\n', b'\r\n'), 0o444)
+        (candidate / 'ca.key').write_bytes((self.pki / 'installation/ca.key').read_bytes())
+        (candidate / 'cert.pem').unlink()
+        stage.write(candidate / 'cert.pem', (self.bridge / 'tls/cert.pem').read_bytes(), 0o444)
+        (candidate / 'key.pem').write_bytes((self.bridge / 'tls/key.pem').read_bytes())
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+
     def test_rotation_refuses_incorrect_directory_mode_without_changing_it(self):
         self.run_setup()
         self.bridge.chmod(0o700)

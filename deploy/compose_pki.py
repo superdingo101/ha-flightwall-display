@@ -260,6 +260,12 @@ def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False):
                            'control': network['control']})
     candidate = pki / 'rotation-candidate'
     pending = pki / '.rotation-candidate-pending'
+
+    def require_distinct_ca(path):
+        stage.require(stage.openssl('x509', '-in', path, '-outform', 'DER') !=
+                      stage.openssl('x509', '-in', authority / 'ca.pem', '-outform', 'DER'),
+                      'rotation candidate matches active CA')
+
     if candidate.exists() or candidate.is_symlink():
         check_directory(candidate, 0o700)
         stage.require(file_bytes(candidate / 'binding.json', 0o600) == metadata,
@@ -271,8 +277,7 @@ def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False):
         verify_pair(candidate / 'ca.pem', candidate / 'ca.key', candidate / 'ca.pem')
         verify_pair(candidate / 'cert.pem', candidate / 'key.pem', candidate / 'ca.pem',
                     network['control'])
-        stage.require(file_bytes(candidate / 'ca.pem', 0o444) != active,
-                      'rotation candidate matches active CA')
+        require_distinct_ca(candidate / 'ca.pem')
         new_ca = file_bytes(candidate / 'ca.pem', 0o444)
         accepted = (active, active + new_ca) if resume_overlap else (active,)
         stage.require(all(copy in accepted for copy in copies), 'active CA copies differ')
@@ -291,8 +296,7 @@ def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False):
     verify_pair(pending / 'ca.pem', pending / 'ca.key', pending / 'ca.pem')
     verify_pair(pending / 'cert.pem', pending / 'key.pem', pending / 'ca.pem',
                 network['control'])
-    stage.require(file_bytes(pending / 'ca.pem', 0o444) != active,
-                  'rotation candidate matches active CA')
+    require_distinct_ca(pending / 'ca.pem')
     sync_files(pending)
     os.rename(pending, candidate)
     certs.fsync_directory(pki)
