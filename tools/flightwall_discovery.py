@@ -19,12 +19,25 @@ version device_id deviceId hostname mac mac_address macAddress setup provisioned
 connected wifi ssid password pass ip ip_address ipAddress gateway default_gateway
 defaultGateway dns dns_server dnsServer subnet netmask subnet_mask static_ip
 staticIP proxy proxy_host proxyHost api_endpoint apiEndpoint server_url serverUrl
-networks open security rssi channel
+networks open security rssi channel id fp mdns configuration
 """.split())
 NETWORK_FIELDS = frozenset("""
 gateway default_gateway defaultGateway dns dns_server dnsServer subnet netmask
 subnet_mask static_ip staticIP proxy proxy_host proxyHost api_endpoint apiEndpoint
 server_url serverUrl
+""".split())
+CONFIGURATION_FIELDS = FIELDS | frozenset("""
+display_config request_config anchor_airports border_brightness_percent border_enable
+brightness_percent clock additional_timezones show_date style clock_dst_enabled
+clock_show_seconds clock_utc_offset_minutes date_format order show_weekday
+flight_display_seconds flight_display_speed hide_max_flights_screen layout_overrides
+area DEFAULT NO_LOGO slots footer1 footer2 heading3 footer2a footer2b heading2a
+heading2b layout_template loading_template locale max_flights_behavior metric_display
+alt_b_unit dist_unit trk_unit vel_unit vr_unit model sleep_time time_zone dst_rule
+standard_utc_offset_minutes data_filters show_commercial_ac show_heli_ac show_light_ac
+show_na_routes show_other_ac show_smalljet_ac radius_request latitude longitude
+max_altitude min_altitude radius_km type tracked_flights created_at flight_number
+show_metrics
 """.split())
 MAX_BODY = 65536
 
@@ -59,6 +72,22 @@ def kind(value):
     return "number"
 
 
+def configuration_shape(value, depth=0):
+    """Return only fixed schema labels and types; never copy values or list items."""
+    if depth >= 8:
+        return {"type": kind(value), "depth_limit": True}
+    result = {"type": kind(value)}
+    if isinstance(value, dict):
+        result["fields"] = {k: configuration_shape(v, depth + 1)
+                            for k, v in sorted(value.items())
+                            if k in CONFIGURATION_FIELDS}
+        result["unknown_fields"] = sum(k not in CONFIGURATION_FIELDS for k in value)
+    elif isinstance(value, list):
+        # Lists may contain user-specific objects or identifiers; count only.
+        result["items"] = len(value)
+    return result
+
+
 def summarize(body):
     if len(body) > MAX_BODY:
         return {"format": "body too large"}
@@ -73,6 +102,10 @@ def summarize(body):
                                   if k in FIELDS}
         result["unknown_fields"] = sum(k not in FIELDS for k in value)
         result["network_field_names"] = sorted(NETWORK_FIELDS.intersection(value))
+        if isinstance(value.get("configuration"), dict):
+            result["configuration_schema"] = configuration_shape(value["configuration"])
+        if isinstance(value.get("networks"), list):
+            result["network_count"] = len(value["networks"])
         if value.get("error") == "softap_only":
             result["setup_only"] = True
     return result
@@ -90,7 +123,9 @@ def probe(target, expected_pin, path):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
-    conn = http.client.HTTPSConnection(target, 443, timeout=4, context=context)
+    conn = http.client.HTTPSConnection(
+        target, 443, timeout=30 if path == "/list-wifi" else 4, context=context
+    )
     try:
         conn.connect()
         actual = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
