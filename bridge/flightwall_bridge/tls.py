@@ -1,6 +1,7 @@
 """Hot-reload one root-managed TLS generation without touching message state."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import ssl
@@ -88,7 +89,7 @@ class ReloadableTLS:
                 # opening the certificate and the private key.
                 base = Path(f"/proc/self/fd/{fd}")
                 candidate = _context(base / "cert.pem", base / "key.pem")
-                _, roots = flightwall_trust.contexts(ca_data)
+                certs, roots = flightwall_trust.contexts(ca_data)
                 matches = []
                 for trust in roots:
                     try:
@@ -97,6 +98,9 @@ class ReloadableTLS:
                         continue
                 if len(matches) != 1:
                     raise ValueError("local TLS generation has no unique trusted CA")
+                matches[0]['trusted_ca_sha256'] = sorted(
+                    hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
+                    for cert in certs)
                 self.active, self.metadata, self.ca_data = candidate, matches[0], ca_data
                 self.reload_ok = True
             finally:

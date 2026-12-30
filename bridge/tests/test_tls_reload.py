@@ -1,5 +1,6 @@
 """Real TLS handshakes across atomic leaf generations; no external network."""
 from pathlib import Path
+import hashlib
 import os
 import ssl
 import sys
@@ -112,6 +113,7 @@ class HotReloadTests(unittest.TestCase):
         stage.generate_leaf(next_pki, next_leaf, self.ip)
         old_ca = (self.pki / 'ca.pem').read_bytes()
         new_ca = (next_pki / 'ca.pem').read_bytes()
+        fingerprint = lambda data: hashlib.sha256(ssl.PEM_cert_to_DER_cert(data.decode())).hexdigest()
         ca = self.pki / 'ca.pem'
 
         def publish(data):
@@ -122,6 +124,8 @@ class HotReloadTests(unittest.TestCase):
         publish(old_ca + new_ca)
         self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], self.peer(self.active))
         self.assertTrue(self.reload.status()['reload_ok'])
+        self.assertEqual(self.reload.status()['trusted_ca_sha256'],
+                         sorted([fingerprint(old_ca), fingerprint(new_ca)]))
         certificates.exchange(self.active, next_leaf)
         new_trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         new_trust.load_verify_locations(cadata=new_ca.decode())
@@ -130,6 +134,7 @@ class HotReloadTests(unittest.TestCase):
         publish(new_ca)
         self.assertEqual(handshake(self.reload.listener, new_trust, self.ip)[0], self.peer(self.active))
         self.assertTrue(self.reload.status()['reload_ok'])
+        self.assertEqual(self.reload.status()['trusted_ca_sha256'], [fingerprint(new_ca)])
 
     def test_invalid_ca_change_keeps_last_valid_context(self):
         old = self.peer(self.active)
