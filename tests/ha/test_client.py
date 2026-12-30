@@ -288,6 +288,16 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         next_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_ca.read_text())).hexdigest()
         assert hass.states.get(health_id).attributes["ha_trusted_ca_sha256"] == sorted([fingerprint, next_fingerprint])
         assert hass.states.get(health_id).attributes["bridge_trusted_ca_sha256"] == [fingerprint]
+        assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is False
+        tls["trusted_ca_sha256"] = sorted([fingerprint, next_fingerprint])
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is True
+        tls["reload_ok"] = False
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is None
+        tls["reload_ok"] = True
         devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
         assert len(devices) == 1
         await hass.services.async_call(DOMAIN, "show_message", {

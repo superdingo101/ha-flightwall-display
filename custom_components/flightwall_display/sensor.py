@@ -101,7 +101,12 @@ class FlightWallTLSHealth(CoordinatorEntity[FlightWallCoordinator], SensorEntity
     @property
     def extra_state_attributes(self):
         tls = self.coordinator.data.get("tls") or {}
+        bridge_roots = tls.get("trusted_ca_sha256")
+        ha_roots = self.coordinator.trusted_ca_sha256
+        aligned = (bridge_roots == ha_roots
+                   if tls.get("reload_ok") is True and bridge_roots and ha_roots else None)
         return {
-            "bridge_trusted_ca_sha256": tls.get("trusted_ca_sha256"),
-            "ha_trusted_ca_sha256": self.coordinator.trusted_ca_sha256,
+            "bridge_trusted_ca_sha256": bridge_roots,
+            "ha_trusted_ca_sha256": ha_roots,
+            "ha_bridge_ca_trust_aligned": aligned,
         }
