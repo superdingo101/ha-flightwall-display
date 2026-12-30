@@ -398,6 +398,33 @@ class ComposePkiTests(unittest.TestCase):
         self.assertTrue((candidate / 'ca.pem').is_file())
         self.run_setup()
 
+    def test_reconcile_cancels_overlap_if_candidate_private_material_is_lost(self):
+        self.run_setup()
+        old = (self.pki / 'installation/ca.pem').read_bytes()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        (candidate / 'ca.key').unlink()
+        self.run_setup()
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old)
+        self.assertEqual((self.routing / 'ca.pem').read_bytes(), old)
+        self.assertFalse((candidate / 'overlap.json').exists())
+        self.assertFalse((candidate / 'rollback.json').exists())
+
+    def test_reconcile_does_not_overwrite_foreign_trust_during_overlap(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        ca = self.routing / 'ca.pem'
+        ca.unlink()
+        stage.write(ca, b'foreign', 0o444)
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.run_setup()
+        self.assertEqual(before, self.snapshot())
+
     def test_abort_overlap_recovers_after_interrupted_volume_changes(self):
         for fail_after in (0, 1, 2):
             with self.subTest(fail_after=fail_after), tempfile.TemporaryDirectory() as tmp:

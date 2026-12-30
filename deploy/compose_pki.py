@@ -403,7 +403,17 @@ def reconcile(pki, bridge, routing, state, network, label, *, source=None, force
         if rollback.exists() or rollback.is_symlink():
             ca = abort_rotation_overlap(pki, bridge, routing, network)
         elif marker.exists() or marker.is_symlink():
-            ca = install_rotation_overlap(pki, bridge, routing, network)
+            try:
+                prepare_rotation(pki, bridge, routing, network, resume_overlap=True)
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                # A missing, expired or invalid candidate must not strand an
+                # otherwise valid old installation. Abort only if the old
+                # identity, journal and both public trust copies validate.
+                ca = abort_rotation_overlap(pki, bridge, routing, network)
+                print('Rotation candidate unavailable; trust overlap cancelled.',
+                      file=sys.stderr, flush=True)
+            else:
+                ca = install_rotation_overlap(pki, bridge, routing, network)
         file_bytes(authority / 'ca.key', 0o600)
         verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
         b = dict(display_id=display_id, label=label, device_source=network['device'],
