@@ -20,12 +20,13 @@ import re
 import secrets
 import signal
 import socket
-import ssl
 import stat
 import subprocess
 import sys
 import time
 from uuid import UUID
+
+import flightwall_trust
 
 POLL_SECONDS = 1
 HTTP_TIMEOUT = 2
@@ -106,17 +107,6 @@ def resolve_targets(hostname):
     return public_targets(tuple(sorted(addresses)))
 
 
-def resolver_failure_category(error):
-    """Return a fixed, sanitized diagnostic; never log resolver output."""
-    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
-        return 'timeout'
-    if isinstance(error, subprocess.CalledProcessError):
-        return 'lookup failed'
-    if isinstance(error, (ValueError, TypeError)):
-        return 'invalid result'
-    return 'resolver unavailable'
-
-
 class DnsScope:
     """Fresh, validated address snapshot; never retain the previous set on failure."""
 
@@ -134,13 +124,11 @@ class DnsScope:
     def current(self):
         started = self.clock()
         if started >= self.next_refresh:
-            reason = None
             try:
                 addresses = public_targets(self.resolve(self.hostname))
                 if self.clock() - started >= DNS_TIMEOUT:
-                    raise TimeoutError('resolver deadline exceeded')
-            except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
-                reason = resolver_failure_category(error)
+                    raise ValueError('resolver deadline exceeded')
+            except (OSError, ValueError, TypeError, subprocess.SubprocessError):
                 self.addresses = ()
                 self.deadline = 0
                 self.next_refresh = self.clock() + DNS_RETRY_SECONDS
@@ -148,14 +136,11 @@ class DnsScope:
                 self.addresses = tuple(sorted(addresses))
                 self.deadline = started + DNS_MAX_AGE_SECONDS
                 self.next_refresh = started + DNS_REFRESH_SECONDS
-            report = (self.addresses, reason)
-            if self.reported != report:
-                self.reported = report
+            if self.reported != self.addresses:
+                self.reported = self.addresses
                 print(f'API hostname scope available: {len(self.addresses)} public addresses'
                       if self.addresses else 'API hostname scope unavailable; normal routing',
                       flush=True)
-                if not self.addresses:
-                    print(f'API hostname lookup failure category: {reason}', flush=True)
         if self.clock() >= self.deadline:
             return (), 0
         return self.addresses, self.deadline
@@ -246,8 +231,16 @@ def lease_for(status, display_id, elapsed):
 class StatusClient:
     def __init__(self, config):
         self.config = config
-        self.ssl_context = ssl.create_default_context(cafile=config.ca_file)
-        self.ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.ssl_context = None
+        self._ca_data = None
+        self._refresh_trust()
+
+    def _refresh_trust(self):
+        data = flightwall_trust.read_bundle(Path(self.config.ca_file))
+        if data != self._ca_data:
+            # Assign only after the entire replacement bundle validates.
+            context = flightwall_trust.combined_context(data)
+            self.ssl_context, self._ca_data = context, data
 
     def read(self):
         # This standalone Linux controller runs on the main thread and owns
@@ -263,6 +256,7 @@ class StatusClient:
         try:
             start = time.monotonic()
             signal.setitimer(signal.ITIMER_REAL, HTTP_TIMEOUT)
+            self._refresh_trust()
             return self._read(start)
         except TimeoutError:
             return 0

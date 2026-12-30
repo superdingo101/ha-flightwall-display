@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'deploy'))
 import stage
 import certificates
+import flightwall_trust
 from flightwall_bridge import tls
 
 
@@ -52,6 +53,9 @@ class HotReloadTests(unittest.TestCase):
         uid = patch.object(tls, 'ROOT_UID', os.getuid())
         uid.start()
         self.addCleanup(uid.stop)
+        trust_uid = patch.object(flightwall_trust, 'ROOT_UID', os.getuid())
+        trust_uid.start()
+        self.addCleanup(trust_uid.stop)
         self.reload = tls.ReloadableTLS(self.active, self.pki / 'ca.pem', self.ip)
         self.trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         self.trust.load_verify_locations(cafile=str(self.pki / 'ca.pem'))
@@ -98,6 +102,49 @@ class HotReloadTests(unittest.TestCase):
         self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], old)
         self.assertFalse(self.reload.status()['reload_ok'])
 
+    def test_ca_overlap_switch_and_retirement(self):
+        next_pki = self.root / 'next-pki'
+        next_pki.mkdir()
+        stage.generate_ca(next_pki)
+        next_leaf = self.root / 'next-leaf'
+        next_leaf.mkdir(mode=0o755)
+        next_leaf.chmod(0o755)
+        stage.generate_leaf(next_pki, next_leaf, self.ip)
+        old_ca = (self.pki / 'ca.pem').read_bytes()
+        new_ca = (next_pki / 'ca.pem').read_bytes()
+        ca = self.pki / 'ca.pem'
+
+        def publish(data):
+            pending = self.pki / 'ca-pending'
+            stage.write(pending, data, 0o444)
+            os.replace(pending, ca)
+
+        publish(old_ca + new_ca)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], self.peer(self.active))
+        self.assertTrue(self.reload.status()['reload_ok'])
+        certificates.exchange(self.active, next_leaf)
+        new_trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        new_trust.load_verify_locations(cadata=new_ca.decode())
+        self.assertEqual(handshake(self.reload.listener, new_trust, self.ip)[0], self.peer(self.active))
+        self.assertTrue(self.reload.status()['reload_ok'])
+        publish(new_ca)
+        self.assertEqual(handshake(self.reload.listener, new_trust, self.ip)[0], self.peer(self.active))
+        self.assertTrue(self.reload.status()['reload_ok'])
+
+    def test_invalid_ca_change_keeps_last_valid_context(self):
+        old = self.peer(self.active)
+        ca = self.pki / 'ca.pem'
+        data = ca.read_bytes()
+        pending = self.pki / 'ca-pending'
+        stage.write(pending, data + data, 0o444)
+        os.replace(pending, ca)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], old)
+        self.assertFalse(self.reload.status()['reload_ok'])
+        stage.write(pending, data, 0o444)
+        os.replace(pending, ca)
+        self.assertEqual(handshake(self.reload.listener, self.trust, self.ip)[0], old)
+        self.assertTrue(self.reload.status()['reload_ok'])
+
 
 class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
     async def test_authenticated_new_leaf_during_active_message(self):
@@ -124,7 +171,8 @@ class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
                     directory.mkdir()
                     directory.chmod(0o755)
                     stage.generate_leaf(pki, directory, ip)
-            with patch.object(tls, 'ROOT_UID', os.getuid()):
+            with patch.object(tls, 'ROOT_UID', os.getuid()), \
+                    patch.object(flightwall_trust, 'ROOT_UID', os.getuid()):
                 reload = tls.ReloadableTLS(active, pki / 'ca.pem', ip)
                 state = DisplayState()
                 enrollment = Enrollment(str(uuid4()), 'Synthetic', ip, 'A' * 43)

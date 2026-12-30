@@ -6,6 +6,8 @@ from pathlib import Path
 import ssl
 import stat
 
+import flightwall_trust
+
 ROOT_UID = 0
 
 
@@ -53,6 +55,7 @@ class ReloadableTLS:
         self.ca = ca
         self.address = address
         self.generation = None
+        self.ca_data = None
         self.reload_ok = False
         self.active = None
         self.metadata = None
@@ -75,23 +78,26 @@ class ReloadableTLS:
                         stat.S_IMODE(info.st_mode) != 0o755):
                     raise ValueError("invalid TLS generation directory")
                 generation = (info.st_dev, info.st_ino, info.st_ctime_ns)
-                if generation == self.generation and self.reload_ok:
+                ca_data = flightwall_trust.read_bundle(self.ca)
+                if generation == self.generation and ca_data == self.ca_data and self.reload_ok:
                     return
                 self.generation = generation
                 _file(os.stat("cert.pem", dir_fd=fd, follow_symlinks=False), ROOT_UID, 0o444)
                 _file(os.stat("key.pem", dir_fd=fd, follow_symlinks=False), os.getuid(), 0o600)
-                _file(self.ca.lstat(), ROOT_UID, 0o444)
                 # A pinned directory FD prevents an atomic exchange between
                 # opening the certificate and the private key.
                 base = Path(f"/proc/self/fd/{fd}")
                 candidate = _context(base / "cert.pem", base / "key.pem")
-                trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                trust.minimum_version = ssl.TLSVersion.TLSv1_2
-                trust.load_verify_locations(cafile=str(self.ca))
-                if len(trust.get_ca_certs()) != 1:
-                    raise ValueError("invalid local CA")
-                metadata = verified_metadata(candidate, trust, self.address)
-                self.active, self.metadata = candidate, metadata
+                _, roots = flightwall_trust.contexts(ca_data)
+                matches = []
+                for trust in roots:
+                    try:
+                        matches.append(verified_metadata(candidate, trust, self.address))
+                    except ssl.SSLError:
+                        continue
+                if len(matches) != 1:
+                    raise ValueError("local TLS generation has no unique trusted CA")
+                self.active, self.metadata, self.ca_data = candidate, matches[0], ca_data
                 self.reload_ok = True
             finally:
                 os.close(fd)
@@ -105,4 +111,3 @@ class ReloadableTLS:
 
     def status(self):
         return {**self.metadata, "reload_ok": self.reload_ok}
-

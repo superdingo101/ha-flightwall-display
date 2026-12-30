@@ -5,6 +5,7 @@ flightwall_bridge/**
 !routing/
 routing/**
 !routing/*.py
+!flightwall_trust.py
 !requirements-service.txt
 !Dockerfile
 !.dockerignore
