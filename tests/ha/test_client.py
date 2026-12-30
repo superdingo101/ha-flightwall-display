@@ -266,9 +266,10 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
     enrollment = Enrollment(str(uuid4()), "TLS HA lab", "127.0.0.1", TOKEN)
     state = DisplayState()
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca.read_text())).hexdigest()
+    leaf_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
     tls = {"leaf_expires_at": 1900000000, "ca_expires_at": 1900000000,
            "reload_ok": True, "trusted_ca_sha256": [fingerprint],
-           "active_ca_sha256": fingerprint}
+           "active_ca_sha256": fingerprint, "leaf_sha256": leaf_fingerprint}
     control, data = make_apps(enrollment, state, tls_status=lambda: tls)
     server = TestServer(control)
     await server.start_server(ssl=context)
@@ -291,14 +292,17 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         assert hass.states.get(health_id).attributes["bridge_trusted_ca_sha256"] == [fingerprint]
         assert hass.states.get(health_id).attributes["bridge_active_ca_sha256"] == fingerprint
         assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is False
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] is None
         tls["trusted_ca_sha256"] = sorted([fingerprint, next_fingerprint])
         await entry.runtime_data.async_refresh()
         await hass.async_block_till_done()
         assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is True
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] == leaf_fingerprint
         tls["reload_ok"] = False
         await entry.runtime_data.async_refresh()
         await hass.async_block_till_done()
         assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is None
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] is None
         tls["reload_ok"] = True
         devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
         assert len(devices) == 1
@@ -347,6 +351,17 @@ async def test_reject_active_ca_outside_trust_bundle(active):
     tls = {"reload_ok": True, "leaf_expires_at": 1800000000,
            "ca_expires_at": 1900000000, "trusted_ca_sha256": ["a" * 64],
            "active_ca_sha256": active}
+    control, _ = make_apps(enrollment, tls_status=lambda: tls)
+    async with TestServer(control) as server, aiohttp.ClientSession() as session:
+        with pytest.raises(BridgeIncompatible):
+            await BridgeClient(session, str(server.make_url("/")), TOKEN).status(enrollment.display_id)
+
+
+@pytest.mark.parametrize("leaf", [None, "abc", "A" * 64, True, ["a" * 64]])
+async def test_reject_malformed_leaf_fingerprint(leaf):
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    tls = {"reload_ok": True, "leaf_expires_at": 1800000000,
+           "ca_expires_at": 1900000000, "leaf_sha256": leaf}
     control, _ = make_apps(enrollment, tls_status=lambda: tls)
     async with TestServer(control) as server, aiohttp.ClientSession() as session:
         with pytest.raises(BridgeIncompatible):

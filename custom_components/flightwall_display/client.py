@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import math
@@ -177,6 +178,31 @@ class BridgeClient:
             raise ValueError("Bridge TLS verification must remain enabled")
         self._tls_context = tls_context
 
+    async def verified_peer_leaf_sha256(self) -> str | None:
+        """Observe a fresh CA- and hostname-verified TLS handshake, without HTTP."""
+        if self._tls_context is None or not self._endpoint.startswith("https://"):
+            return None
+        endpoint = urlsplit(self._endpoint)
+        writer = None
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(endpoint.hostname, endpoint.port or 443,
+                                        ssl=self._tls_context, server_hostname=endpoint.hostname),
+                timeout=8,
+            )
+            tls = writer.get_extra_info("ssl_object")
+            peer = tls.getpeercert(binary_form=True) if tls is not None else None
+            return hashlib.sha256(peer).hexdigest() if peer else None
+        except (OSError, ValueError, asyncio.TimeoutError):
+            return None
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2)
+                except (OSError, asyncio.TimeoutError):
+                    pass
+
     async def _request(self, method, path, body=None) -> dict:
         try:
             async with self._session.request(
@@ -264,6 +290,10 @@ class BridgeClient:
             active = tls["active_ca_sha256"]
             if (type(active) is not str or re.fullmatch(r"[0-9a-f]{64}", active) is None
                     or active not in tls.get("trusted_ca_sha256", [])):
+                raise BridgeIncompatible("Invalid bridge TLS diagnostics")
+        if tls and "leaf_sha256" in tls:
+            leaf = tls["leaf_sha256"]
+            if type(leaf) is not str or re.fullmatch(r"[0-9a-f]{64}", leaf) is None:
                 raise BridgeIncompatible("Invalid bridge TLS diagnostics")
         return result
 

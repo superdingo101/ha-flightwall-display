@@ -46,6 +46,7 @@ def verified_metadata(server, trust, address):
             return {
                 "leaf_expires_at": ssl.cert_time_to_seconds(c.getpeercert()["notAfter"]),
                 "ca_expires_at": ssl.cert_time_to_seconds(trust.get_ca_certs()[0]["notAfter"]),
+                "leaf_sha256": hashlib.sha256(c.getpeercert(binary_form=True)).hexdigest(),
             }
     raise ValueError("TLS generation validation incomplete")
 
@@ -117,3 +118,5 @@ class ReloadableTLS:
 
     def status(self):
         return {**self.metadata, "reload_ok": self.reload_ok}
+
+

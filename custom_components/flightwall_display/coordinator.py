@@ -35,7 +35,16 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
 
     async def _async_update_data(self):
         try:
-            return await self.client.status(self.display_id)
+            status = await self.client.status(self.display_id)
+            tls = status.get("tls") or {}
+            roots = tls.get("trusted_ca_sha256")
+            verified_leaf = None
+            if (tls.get("reload_ok") is True and type(roots) is list and len(roots) == 2
+                    and roots == self.trusted_ca_sha256 and tls.get("leaf_sha256")):
+                peer = await self.client.verified_peer_leaf_sha256()
+                if peer == tls["leaf_sha256"]:
+                    verified_leaf = peer
+            return {**status, "ha_verified_bridge_leaf_sha256": verified_leaf}
         except BridgeAuthError as err:
             raise ConfigEntryAuthFailed("FlightWall bridge rejected credentials") from err
         except BridgeError as err:

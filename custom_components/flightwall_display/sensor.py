@@ -108,6 +108,8 @@ class FlightWallTLSHealth(CoordinatorEntity[FlightWallCoordinator], SensorEntity
         return {
             "bridge_trusted_ca_sha256": bridge_roots,
             "bridge_active_ca_sha256": tls.get("active_ca_sha256"),
+            "bridge_leaf_sha256": tls.get("leaf_sha256"),
             "ha_trusted_ca_sha256": ha_roots,
             "ha_bridge_ca_trust_aligned": aligned,
+            "ha_verified_bridge_leaf_sha256": self.coordinator.data.get("ha_verified_bridge_leaf_sha256"),
         }
