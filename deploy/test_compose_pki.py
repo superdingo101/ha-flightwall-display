@@ -395,6 +395,25 @@ class ComposePkiTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
         self.assertFalse((candidate / 'rollback.json').exists())
 
+    def test_overlap_and_staging_refuse_other_rotation_transitions(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        for name in ('rollback.json', 'switch.json', 'switch-rollback.json'):
+            with self.subTest(name=name):
+                marker = candidate / name
+                stage.write(marker, b'{}\n', 0o600)
+                before = self.snapshot()
+                with pki.locked(self.pki):
+                    with self.assertRaises(ValueError):
+                        pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+                    with self.assertRaises(ValueError):
+                        pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+                self.assertEqual(before, self.snapshot())
+                marker.unlink()
+
     def test_abort_overlap_does_not_require_candidate_private_material(self):
         self.run_setup()
         old = (self.pki / 'installation/ca.pem').read_bytes()

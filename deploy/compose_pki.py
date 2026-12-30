@@ -350,8 +350,11 @@ def install_rotation_overlap(pki, bridge, routing, network):
     """
     marker = pki / 'rotation-candidate' / 'overlap.json'
     rollback = pki / 'rotation-candidate' / 'rollback.json'
-    stage.require(not (rollback.exists() or rollback.is_symlink()),
-                  'rotation overlap rollback is in progress')
+    switching = pki / 'rotation-candidate' / 'switch.json'
+    switch_rollback = pki / 'rotation-candidate' / 'switch-rollback.json'
+    stage.require(not any(path.exists() or path.is_symlink()
+                          for path in (rollback, switching, switch_rollback)),
+                  'another rotation transition is in progress')
     resume = marker.exists() or marker.is_symlink()
     old, new = prepare_rotation(pki, bridge, routing, network, resume_overlap=resume)
     expected = json_bytes({'old_ca_sha256': hashlib.sha256(old).hexdigest(),
@@ -406,7 +409,11 @@ def stage_rotation_leaf(pki, bridge, routing, network):
     candidate = pki / 'rotation-candidate'
     overlap = candidate / 'overlap.json'
     rollback = candidate / 'rollback.json'
-    stage.require(not (rollback.exists() or rollback.is_symlink()), 'rollback in progress')
+    switching = candidate / 'switch.json'
+    switch_rollback = candidate / 'switch-rollback.json'
+    stage.require(not any(path.exists() or path.is_symlink()
+                          for path in (rollback, switching, switch_rollback)),
+                  'another rotation transition is in progress')
     old, new = prepare_rotation(pki, bridge, routing, network, resume_overlap=True)
     expected = json_bytes({'old_ca_sha256': hashlib.sha256(old).hexdigest(),
                            'new_ca_sha256': hashlib.sha256(new).hexdigest()})
