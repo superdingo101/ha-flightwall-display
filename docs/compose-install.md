@@ -49,6 +49,12 @@ docker compose up -d
 
 Do not use `latest`, mix release versions, or use `down -v` for ordinary maintenance. Volume deletion destroys credentials/CA and the durable routing ownership record. If an abrupt stop left an inert table, restart with the same ownership volume, let the controller reclaim its table, and stop cleanly before considering destructive removal. Never flush unrelated nftables rules. Destructive reset/CA rotation and changed-network migration are separate acceptance work, not implemented by these commands.
 
+## Hostname warnings
+
+The routing controller resolves the vendor hostname and returns to ordinary flight routing if a lookup cannot be trusted. If its logs report an unavailable hostname scope, the next log line gives a sanitized category: `timeout`, `lookup failed`, `invalid result`, or `resolver unavailable`. The category helps narrow investigation; it does not by itself identify a cable, network, DNS provider, or device fault. No addresses or raw resolver output are logged.
+
+To inspect recent events use `docker compose logs --since=1h routing`. A message may be delayed while hostname scope is unavailable. The controller retries; it does not fall back to an unvalidated destination.
+
 ## Certificate maintenance
 
 The network-disabled certificate service owns the CA signing key in its own volume, which neither the unprivileged bridge nor the routing controller mounts. Bridge and routing only receive their required read-only configuration and the public CA. Only the routing container has NET_ADMIN in the host network namespace; the certificate service has limited file-management capabilities. There is no host filesystem bind by default. The certificate service periodically checks and generates a new 365-day server leaf when fewer than 30 days remain (hourly checks). The initial CA lasts five years; the CA is never silently rotated. A supported, tested CA rotation and trust-update procedure does not yet exist; plan to retain the CA and follow future release guidance before it expires. A warning begins at 400 days remaining, and renewal requires enough CA lifetime to cover a fresh leaf. CA rotation and HA trust update require a dedicated explicit procedure before that deadline; no internet or ACME service is needed.
