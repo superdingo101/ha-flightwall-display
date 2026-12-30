@@ -48,6 +48,7 @@ class FlightWallState(CoordinatorEntity[FlightWallCoordinator], SensorEntity):
             "revision": data["revision"],
             "last_served_revision": data["last_served_revision"],
             "remaining_seconds": round(data["remaining_seconds"]),
+            **({"delivery_pending": data["delivery_pending"]} if "delivery_pending" in data else {}),
             "contact_age_seconds": (
                 None if data["contact_age_seconds"] is None else round(data["contact_age_seconds"])
             ),
