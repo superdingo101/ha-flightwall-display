@@ -158,6 +158,7 @@ class HotReloadTests(unittest.TestCase):
 class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
     async def test_journaled_ca_switch_and_abort_keep_message_state(self):
         import asyncio
+        import aiohttp
         import compose_pki as pki
         import json
         from uuid import uuid4
@@ -244,6 +245,8 @@ lease.StatusClient(config, attestor=proof).read()
                         new_ca = (pki_dir / 'rotation-candidate/ca.pem').read_bytes()
                         new_trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                         new_trust.load_verify_locations(cadata=new_ca.decode())
+                        with self.assertRaises(aiohttp.ClientConnectorCertificateError):
+                            await ctrl.get(base, ssl=old_trust, headers=headers)
                         async with ctrl.get(base, ssl=new_trust, headers=headers) as response:
                             self.assertEqual(response.status, 200)
                             self.assertTrue((await response.json())['tls']['reload_ok'])
