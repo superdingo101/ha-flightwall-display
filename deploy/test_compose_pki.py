@@ -942,3 +942,37 @@ class ComposePkiTests(unittest.TestCase):
                                                   now=first['expires_monotonic_ns'] + 1)
         self.assertNotEqual(first['nonce'], second['nonce'])
         self.assertNotEqual(first['leaf_sha256'], second['leaf_sha256'])
+
+    def test_controller_challenge_recovers_around_atomic_publication(self):
+        for after_replace in (False, True):
+            with self.subTest(after_replace=after_replace), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+                for path in paths:
+                    path.mkdir()
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                stage.write(paths[3] / 'owner-id', b'a' * 32, 0o600)
+                boot = str(uuid4())
+                with pki.locked(paths[0]):
+                    pki.prepare_rotation(paths[0], paths[1], paths[2], self.network)
+                    pki.install_rotation_overlap(paths[0], paths[1], paths[2], self.network)
+                original = os.replace
+
+                def interrupted(source, target):
+                    if Path(target).name == pki.ROTATION_CHALLENGE:
+                        if after_replace:
+                            original(source, target)
+                        raise OSError('interrupted challenge publication')
+                    return original(source, target)
+
+                with patch.object(os, 'replace', side_effect=interrupted):
+                    with pki.locked(paths[0]), self.assertRaises(OSError):
+                        pki.issue_rotation_challenge(*paths, self.network, boot_id=boot, now=100)
+                existing = paths[3] / pki.ROTATION_CHALLENGE
+                published = json.loads(existing.read_text()) if existing.exists() else None
+                with pki.locked(paths[0]):
+                    request = pki.issue_rotation_challenge(*paths, self.network, boot_id=boot, now=101)
+                if published is not None:
+                    self.assertEqual(request, published)
+                self.assertEqual(json.loads(existing.read_text()), request)
+                self.assertFalse((paths[3] / ('.' + pki.ROTATION_CHALLENGE + '.pending')).exists())
