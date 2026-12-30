@@ -154,6 +154,75 @@ class HotReloadTests(unittest.TestCase):
 
 
 class LiveRenewalTests(unittest.IsolatedAsyncioTestCase):
+    async def test_journaled_ca_switch_and_abort_keep_message_state(self):
+        import compose_pki as pki
+        from uuid import uuid4
+        from aiohttp.test_utils import TestClient, TestServer
+        from flightwall_bridge.server import Enrollment, make_apps
+        from flightwall_bridge.state import DisplayState
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+            for path in paths:
+                path.mkdir()
+            pki_dir, bridge, routing, state_dir = paths
+            ip = '127.0.0.1'
+            network = {'interface': 'test0', 'device': '10.99.0.42', 'listener': '10.99.0.1',
+                       'control': ip, 'device_port': 18080, 'control_port': 18081}
+            with patch.object(stage, 'private_ip', return_value=ip), \
+                    patch.object(stage, 'BRIDGE_UID', os.getuid()), \
+                    patch.object(pki, 'ROOT_UID', os.getuid()), \
+                    patch.object(tls, 'ROOT_UID', os.getuid()), \
+                    patch.object(flightwall_trust, 'ROOT_UID', os.getuid()):
+                pki.reconcile(*paths, network, 'Synthetic')
+                old_ca = (pki_dir / 'installation/ca.pem').read_bytes()
+                reload = tls.ReloadableTLS(bridge / 'tls', bridge / 'ca.pem', ip)
+                state = DisplayState()
+                enrollment = Enrollment(str(uuid4()), 'Synthetic', ip, 'A' * 43)
+                control, data = make_apps(enrollment, state, tls_status=reload.status)
+                server = TestServer(control, host=ip)
+                await server.start_server(ssl=reload.listener)
+                old_trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                old_trust.load_verify_locations(cadata=old_ca.decode())
+                try:
+                    async with TestClient(server) as ctrl, TestClient(TestServer(data, host=ip)) as device:
+                        headers = {'Authorization': 'Bearer ' + enrollment.token, 'Connection': 'close'}
+                        base = '/v1/displays/' + enrollment.display_id
+                        async with ctrl.put(base + '/message', ssl=old_trust, headers=headers, json={
+                            'epoch': state.epoch, 'expected_revision': state.revision,
+                            'operation_id': str(uuid4()), 'line1': 'CA SWITCH', 'ttl_seconds': 300,
+                        }) as response:
+                            self.assertEqual(response.status, 200)
+                        async with device.post('/v2/flights') as response:
+                            self.assertEqual(response.status, 200)
+                            body = await response.read()
+                        before = state.status()
+                        with pki.locked(pki_dir):
+                            pki.prepare_rotation(pki_dir, bridge, routing, network)
+                            pki.install_rotation_overlap(pki_dir, bridge, routing, network)
+                            pki.switch_rotation_leaf(pki_dir, bridge, routing, network)
+                        new_ca = (pki_dir / 'rotation-candidate/ca.pem').read_bytes()
+                        new_trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                        new_trust.load_verify_locations(cadata=new_ca.decode())
+                        async with ctrl.get(base, ssl=new_trust, headers=headers) as response:
+                            self.assertEqual(response.status, 200)
+                            self.assertTrue((await response.json())['tls']['reload_ok'])
+                        async with device.post('/v2/flights') as response:
+                            self.assertEqual(await response.read(), body)
+                        with pki.locked(pki_dir):
+                            pki.abort_rotation_leaf_switch(pki_dir, bridge, routing, network)
+                        async with ctrl.get(base, ssl=old_trust, headers=headers) as response:
+                            self.assertEqual(response.status, 200)
+                        after = state.status()
+                        self.assertEqual(after['epoch'], before['epoch'])
+                        self.assertEqual(after['revision'], before['revision'])
+                        self.assertEqual(after['desired_state'], 'message')
+                        self.assertLessEqual(after['remaining_seconds'], before['remaining_seconds'])
+                        self.assertGreater(after['remaining_seconds'], 0)
+                finally:
+                    await server.close()
+
     async def test_authenticated_new_leaf_during_active_message(self):
         import asyncio
         import json

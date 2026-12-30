@@ -382,6 +382,19 @@ class ComposePkiTests(unittest.TestCase):
             pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
         self.run_setup()
 
+    def test_abort_overlap_refuses_pending_leaf_switch(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        stage.write(candidate / 'switch.json', b'{}\n', 0o600)
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((candidate / 'rollback.json').exists())
+
     def test_abort_overlap_does_not_require_candidate_private_material(self):
         self.run_setup()
         old = (self.pki / 'installation/ca.pem').read_bytes()
@@ -585,3 +598,213 @@ class ComposePkiTests(unittest.TestCase):
             pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
         self.assertTrue(pending.is_symlink())
         self.assertFalse((self.bridge / '.rotation-leaf').exists())
+
+    def test_internal_leaf_switch_is_atomic_and_preserves_old_generation(self):
+        self.run_setup()
+        old_leaf = (self.bridge / 'tls/cert.pem').read_bytes()
+        token = (self.bridge / 'token').read_bytes()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            bundle = pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.switch_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), (candidate / 'cert.pem').read_bytes())
+        self.assertEqual((self.bridge / '.rotation-leaf/generation/cert.pem').read_bytes(), old_leaf)
+        self.assertEqual((self.bridge / 'token').read_bytes(), token)
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), bundle)
+        self.assertTrue((candidate / 'switch.json').is_file())
+        before = self.snapshot()
+        self.run_setup()
+        self.assertEqual(before, self.snapshot())
+        with self.assertRaises(ValueError):
+            self.run_setup(force=True)
+        self.assertEqual(before, self.snapshot())
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+
+    def test_internal_leaf_switch_recovers_before_and_after_exchange(self):
+        for after_exchange in (False, True):
+            with self.subTest(after_exchange=after_exchange), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+                for path in paths:
+                    path.mkdir()
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                old_leaf = (paths[1] / 'tls/cert.pem').read_bytes()
+                with pki.locked(paths[0]):
+                    pki.prepare_rotation(paths[0], paths[1], paths[2], self.network)
+                    pki.install_rotation_overlap(paths[0], paths[1], paths[2], self.network)
+                original = certs.exchange
+
+                def interrupted(left, right):
+                    if after_exchange:
+                        original(left, right)
+                    raise OSError('interrupted around leaf exchange')
+
+                with patch.object(certs, 'exchange', side_effect=interrupted):
+                    with pki.locked(paths[0]), self.assertRaises(OSError):
+                        pki.switch_rotation_leaf(paths[0], paths[1], paths[2], self.network)
+                marker = paths[0] / 'rotation-candidate/switch.json'
+                self.assertTrue(marker.is_file())
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                self.assertEqual((paths[1] / 'tls/cert.pem').read_bytes(),
+                                 (paths[0] / 'rotation-candidate/cert.pem').read_bytes())
+                self.assertEqual((paths[1] / '.rotation-leaf/generation/cert.pem').read_bytes(), old_leaf)
+
+    def test_switch_recovery_refuses_tampered_journal(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        with patch.object(certs, 'exchange', side_effect=OSError):
+            with pki.locked(self.pki), self.assertRaises(OSError):
+                pki.switch_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        marker = self.pki / 'rotation-candidate/switch.json'
+        marker.write_text('{}\n')
+        before = self.snapshot()
+        with self.assertRaises(ValueError):
+            self.run_setup()
+        self.assertEqual(before, self.snapshot())
+
+    def test_switch_recovery_uses_public_roots_when_signing_keys_are_missing(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        original = certs.exchange
+
+        def interrupted_after_exchange(left, right):
+            original(left, right)
+            raise OSError('interrupted after exchange')
+
+        with patch.object(certs, 'exchange', side_effect=interrupted_after_exchange):
+            with pki.locked(self.pki), self.assertRaises(OSError):
+                pki.switch_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        expected = (candidate / 'cert.pem').read_bytes()
+        for path in (candidate / 'ca.key', candidate / 'cert.pem', candidate / 'key.pem',
+                     self.pki / 'installation/ca.key'):
+            path.unlink()
+        self.run_setup()
+        self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), expected)
+        self.assertTrue((candidate / 'switch.json').is_file())
+
+    def test_switch_recovery_does_not_start_without_signing_keys(self):
+        self.run_setup()
+        old_leaf = (self.bridge / 'tls/cert.pem').read_bytes()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        with patch.object(certs, 'exchange', side_effect=OSError):
+            with pki.locked(self.pki), self.assertRaises(OSError):
+                pki.switch_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        (self.pki / 'rotation-candidate/ca.key').unlink()
+        before = self.snapshot()
+        with self.assertRaises(FileNotFoundError):
+            self.run_setup()
+        self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
+        self.assertEqual(before, self.snapshot())
+
+    def test_abort_leaf_switch_restores_old_leaf_and_trust(self):
+        self.run_setup()
+        original = self.snapshot()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.switch_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+            pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
+        after = self.snapshot()
+        for path, value in original.items():
+            self.assertEqual(after[path], value, path)
+        candidate = self.pki / 'rotation-candidate'
+        self.assertFalse((candidate / 'switch.json').exists())
+        self.assertFalse((candidate / 'switch-rollback.json').exists())
+        self.assertFalse((candidate / 'overlap.json').exists())
+        self.assertTrue((candidate / 'ca.key').exists())
+        self.run_setup()
+
+    def test_abort_leaf_switch_recovers_around_exchange(self):
+        for after_exchange in (False, True):
+            with self.subTest(after_exchange=after_exchange), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+                for path in paths:
+                    path.mkdir()
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                old_ca = (paths[0] / 'installation/ca.pem').read_bytes()
+                old_leaf = (paths[1] / 'tls/cert.pem').read_bytes()
+                with pki.locked(paths[0]):
+                    pki.prepare_rotation(paths[0], paths[1], paths[2], self.network)
+                    pki.install_rotation_overlap(paths[0], paths[1], paths[2], self.network)
+                    pki.switch_rotation_leaf(paths[0], paths[1], paths[2], self.network)
+                original = certs.exchange
+
+                def interrupted(left, right):
+                    if after_exchange:
+                        original(left, right)
+                    raise OSError('interrupted during rollback exchange')
+
+                with patch.object(certs, 'exchange', side_effect=interrupted):
+                    with pki.locked(paths[0]), self.assertRaises(OSError):
+                        pki.abort_rotation_leaf_switch(paths[0], paths[1], paths[2], self.network)
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                self.assertEqual((paths[1] / 'tls/cert.pem').read_bytes(), old_leaf)
+                self.assertEqual((paths[1] / 'ca.pem').read_bytes(), old_ca)
+                self.assertEqual((paths[2] / 'ca.pem').read_bytes(), old_ca)
+                self.assertFalse((paths[0] / 'rotation-candidate/switch-rollback.json').exists())
+
+    def test_abort_leaf_switch_recovers_after_switch_marker_removal(self):
+        self.run_setup()
+        old_ca = (self.pki / 'installation/ca.pem').read_bytes()
+        old_leaf = (self.bridge / 'tls/cert.pem').read_bytes()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.switch_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        with patch.object(pki, '_replace_overlap', side_effect=OSError):
+            with pki.locked(self.pki), self.assertRaises(OSError):
+                pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        self.assertFalse((candidate / 'switch.json').exists())
+        self.assertTrue((candidate / 'switch-rollback.json').exists())
+        self.run_setup()
+        self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old_ca)
+        self.assertEqual((self.routing / 'ca.pem').read_bytes(), old_ca)
+        self.assertFalse((candidate / 'switch-rollback.json').exists())
+
+    def test_leaf_rollback_allows_expired_new_leaf_but_refuses_expired_old_leaf(self):
+        for expired in ('new', 'old'):
+            with self.subTest(expired=expired), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+                for path in paths:
+                    path.mkdir()
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                old_leaf = (paths[1] / 'tls/cert.pem').read_bytes()
+                with pki.locked(paths[0]):
+                    pki.prepare_rotation(paths[0], paths[1], paths[2], self.network)
+                    pki.install_rotation_overlap(paths[0], paths[1], paths[2], self.network)
+                    pki.switch_rotation_leaf(paths[0], paths[1], paths[2], self.network)
+                new_leaf = (paths[1] / 'tls/cert.pem').read_bytes()
+                original = pki.verify_pair
+
+                def simulate_expiry(cert, key, ca, address=None, *, check_time=True):
+                    if check_time and address is not None:
+                        selected = paths[0] / ('rotation-candidate/ca.pem' if expired == 'new'
+                                               else 'installation/ca.pem')
+                        if ca == selected:
+                            raise ValueError('simulated expired leaf')
+                    return original(cert, key, ca, address, check_time=check_time)
+
+                with patch.object(pki, 'verify_pair', side_effect=simulate_expiry):
+                    if expired == 'new':
+                        with pki.locked(paths[0]):
+                            pki.abort_rotation_leaf_switch(paths[0], paths[1], paths[2], self.network)
+                        self.assertEqual((paths[1] / 'tls/cert.pem').read_bytes(), old_leaf)
+                    else:
+                        with pki.locked(paths[0]), self.assertRaises(ValueError):
+                            pki.abort_rotation_leaf_switch(paths[0], paths[1], paths[2], self.network)
+                        self.assertEqual((paths[1] / 'tls/cert.pem').read_bytes(), new_leaf)
+                        self.assertFalse((paths[0] / 'rotation-candidate/switch-rollback.json').exists())

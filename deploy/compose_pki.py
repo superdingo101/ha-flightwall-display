@@ -211,7 +211,8 @@ def leaf(bridge, authority, network, *, force=False):
     print('Server leaf generated or renewed; enrollment and CA unchanged.', flush=True)
 
 
-def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False, for_abort=False):
+def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False, for_abort=False,
+                     resume_switch=False):
     """Prepare a private candidate without changing any active trust or keys.
 
     The caller holds the certificate lock. This is an internal building block;
@@ -257,8 +258,14 @@ def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False, for
     check_directory(bridge / 'tls', 0o755)
     file_bytes(bridge / 'tls/cert.pem', 0o444)
     file_bytes(bridge / 'tls/key.pem', 0o600, stage.BRIDGE_UID)
-    verify_pair(bridge / 'tls/cert.pem', bridge / 'tls/key.pem',
-                authority / 'ca.pem', network['control'], check_time=not for_abort)
+    if resume_switch:
+        stage.require(resume_overlap and for_abort and
+                      ((pki / 'rotation-candidate' / 'switch.json').is_file() or
+                       (pki / 'rotation-candidate' / 'switch-rollback.json').is_file()),
+                      'leaf switch journal required')
+    else:
+        verify_pair(bridge / 'tls/cert.pem', bridge / 'tls/key.pem',
+                    authority / 'ca.pem', network['control'], check_time=not for_abort)
     metadata = json_bytes({'active_ca_sha256': hashlib.sha256(active).hexdigest(),
                            'display_id': identity['display_id'],
                            'control': network['control']})
@@ -363,8 +370,11 @@ def abort_rotation_overlap(pki, bridge, routing, network):
     markers are bound to the exact validated old and candidate roots.
     """
     candidate = pki / 'rotation-candidate'
+    switching = candidate / 'switch.json'
     overlap = candidate / 'overlap.json'
     rollback = candidate / 'rollback.json'
+    stage.require(not (switching.exists() or switching.is_symlink()),
+                  'leaf switch must be resolved before trust rollback')
     stage.require(overlap.exists() or overlap.is_symlink() or
                   rollback.exists() or rollback.is_symlink(),
                   'no rotation overlap to abort')
@@ -446,6 +456,167 @@ def stage_rotation_leaf(pki, bridge, routing, network):
     certs.fsync_directory(bridge)
 
 
+def switch_rotation_leaf(pki, bridge, routing, network):
+    """Internal switch primitive; caller must hold lock and verify adoption.
+
+    No public command invokes this. Its journal makes an interrupted directory
+    exchange resumable, but HA/controller authorization is not implemented.
+    """
+    candidate = pki / 'rotation-candidate'
+    marker = candidate / 'switch.json'
+    rollback = candidate / 'switch-rollback.json'
+    stage.require(not (rollback.exists() or rollback.is_symlink()), 'leaf rollback in progress')
+    prepared = bridge / '.rotation-leaf'
+    active = bridge / 'tls'
+    staged = prepared / 'generation'
+    if not (marker.exists() or marker.is_symlink()):
+        stage_rotation_leaf(pki, bridge, routing, network)
+        old_ca, new_ca = prepare_rotation(pki, bridge, routing, network, resume_overlap=True)
+        old_leaf = file_bytes(active / 'cert.pem', 0o444)
+        new_leaf = file_bytes(staged / 'cert.pem', 0o444)
+        record = {
+            'old_ca_sha256': hashlib.sha256(old_ca).hexdigest(),
+            'new_ca_sha256': hashlib.sha256(new_ca).hexdigest(),
+            'old_leaf_sha256': hashlib.sha256(old_leaf).hexdigest(),
+            'new_leaf_sha256': hashlib.sha256(new_leaf).hexdigest(),
+        }
+        stage.require(record['old_leaf_sha256'] != record['new_leaf_sha256'],
+                      'rotation leaf matches active leaf')
+        # This durable intent must follow adoption checks in the future public
+        # workflow; recovery will complete the exchange once it exists.
+        atomic_file(marker, json_bytes(record), 0o600)
+    return resume_rotation_leaf_switch(pki, bridge, routing, network)
+
+
+def _rotation_leaf_switch_state(pki, bridge, routing, network, *, rolling_back=False,
+                                for_abort=False):
+    """Validate both leaf generations and their journal without changing them."""
+    candidate = pki / 'rotation-candidate'
+    switching = candidate / 'switch.json'
+    rollback = candidate / 'switch-rollback.json'
+    marker = rollback if rolling_back else switching
+    record = stage.strict_json(file_bytes(marker, 0o600))
+    keys = {'old_ca_sha256', 'new_ca_sha256', 'old_leaf_sha256', 'new_leaf_sha256'}
+    stage.require(type(record) is dict and set(record) == keys and
+                  all(type(value) is str and len(value) == 64 and
+                      all(char in '0123456789abcdef' for char in value)
+                      for value in record.values()), 'invalid switch journal')
+    old_ca, new_ca = prepare_rotation(pki, bridge, routing, network,
+                                     resume_overlap=True, for_abort=True, resume_switch=True)
+    stage.require(record['old_ca_sha256'] == hashlib.sha256(old_ca).hexdigest() and
+                  record['new_ca_sha256'] == hashlib.sha256(new_ca).hexdigest() and
+                  record['old_leaf_sha256'] != record['new_leaf_sha256'],
+                  'switch journal does not match installation')
+    overlap = candidate / 'overlap.json'
+    expected_overlap = json_bytes({'old_ca_sha256': record['old_ca_sha256'],
+                                   'new_ca_sha256': record['new_ca_sha256']})
+    if rolling_back and not (switching.exists() or switching.is_symlink()):
+        # The old leaf must already be active when trust rollback has begun.
+        if overlap.exists() or overlap.is_symlink():
+            stage.require(file_bytes(overlap, 0o600) == expected_overlap,
+                          'invalid overlap journal')
+    else:
+        stage.require(file_bytes(overlap, 0o600) == expected_overlap and
+                      all(file_bytes(path / 'ca.pem', 0o444) == old_ca + new_ca
+                          for path in (bridge, routing)) and
+                      not ((candidate / 'rollback.json').exists() or
+                           (candidate / 'rollback.json').is_symlink()),
+                      'complete trust overlap required')
+    if rolling_back and (switching.exists() or switching.is_symlink()):
+        stage.require(file_bytes(switching, 0o600) == file_bytes(rollback, 0o600),
+                      'conflicting leaf journals')
+    prepared = bridge / '.rotation-leaf'
+    info = prepared.lstat()
+    stage.require(stat.S_ISDIR(info.st_mode) and
+                  (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                  stat.S_IMODE(info.st_mode) == 0o700 and
+                  {child.name for child in prepared.iterdir()} == {'generation'},
+                  'unsafe rotation staging')
+    active, staged = bridge / 'tls', prepared / 'generation'
+    for directory in (active, staged):
+        info = directory.lstat()
+        stage.require(stat.S_ISDIR(info.st_mode) and
+                      (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                      stat.S_IMODE(info.st_mode) == 0o755 and
+                      {child.name for child in directory.iterdir()} == {'cert.pem', 'key.pem'},
+                      'unsafe leaf generation')
+        file_bytes(directory / 'key.pem', 0o600, stage.BRIDGE_UID)
+    active_hash = hashlib.sha256(file_bytes(active / 'cert.pem', 0o444)).hexdigest()
+    staged_hash = hashlib.sha256(file_bytes(staged / 'cert.pem', 0o444)).hexdigest()
+    stage.require({active_hash, staged_hash} ==
+                  {record['old_leaf_sha256'], record['new_leaf_sha256']},
+                  'leaf generations do not match switch journal')
+    old_leaf = active if active_hash == record['old_leaf_sha256'] else staged
+    new_leaf = staged if old_leaf == active else active
+    verify_pair(old_leaf / 'cert.pem', old_leaf / 'key.pem',
+                pki / 'installation/ca.pem', network['control'],
+                check_time=rolling_back or for_abort)
+    verify_pair(new_leaf / 'cert.pem', new_leaf / 'key.pem', candidate / 'ca.pem',
+                network['control'], check_time=not (rolling_back or for_abort))
+    if rolling_back and not (switching.exists() or switching.is_symlink()):
+        stage.require(old_leaf == active, 'old leaf must be active before trust rollback')
+    return old_ca, new_ca, active, staged, old_leaf, prepared
+
+
+def resume_rotation_leaf_switch(pki, bridge, routing, network):
+    """Finish only a journaled and fully validated atomic leaf exchange."""
+    candidate = pki / 'rotation-candidate'
+    rollback = candidate / 'switch-rollback.json'
+    stage.require(not (rollback.exists() or rollback.is_symlink()), 'leaf rollback in progress')
+    old_ca, new_ca, active, staged, old_leaf, prepared = _rotation_leaf_switch_state(
+        pki, bridge, routing, network)
+    if old_leaf == active:
+        # Do not start a switch if either signing key has disappeared or no
+        # longer matches. After an exchange, keep the verified leaf serving
+        # and report missing signing material rather than disrupting it.
+        file_bytes(pki / 'installation/ca.key', 0o600)
+        file_bytes(candidate / 'ca.key', 0o600)
+        verify_pair(pki / 'installation/ca.pem', pki / 'installation/ca.key',
+                    pki / 'installation/ca.pem')
+        verify_pair(candidate / 'ca.pem', candidate / 'ca.key', candidate / 'ca.pem')
+        certs.exchange(active, staged)
+        certs.fsync_directory(bridge)
+        certs.fsync_directory(prepared)
+    return old_ca + new_ca
+
+
+def abort_rotation_leaf_switch(pki, bridge, routing, network):
+    """Restore the verified old leaf and old-only trust, with durable recovery."""
+    candidate = pki / 'rotation-candidate'
+    switching = candidate / 'switch.json'
+    rollback = candidate / 'switch-rollback.json'
+    if not (rollback.exists() or rollback.is_symlink()):
+        old_ca, new_ca, active, staged, old_leaf, prepared = _rotation_leaf_switch_state(
+            pki, bridge, routing, network, for_abort=True)
+        # Never intentionally return to an expired or otherwise invalid leaf.
+        verify_pair(old_leaf / 'cert.pem', old_leaf / 'key.pem',
+                    pki / 'installation/ca.pem', network['control'])
+        atomic_file(rollback, file_bytes(switching, 0o600), 0o600)
+    old_ca, new_ca, active, staged, old_leaf, prepared = _rotation_leaf_switch_state(
+        pki, bridge, routing, network, rolling_back=True)
+    if old_leaf != active:
+        certs.exchange(active, staged)
+        certs.fsync_directory(bridge)
+        certs.fsync_directory(prepared)
+    if switching.exists() or switching.is_symlink():
+        stage.require(file_bytes(switching, 0o600) == file_bytes(rollback, 0o600),
+                      'conflicting leaf journals')
+        switching.unlink()
+        certs.fsync_directory(candidate)
+    overlap = candidate / 'overlap.json'
+    trust_rollback = candidate / 'rollback.json'
+    if (overlap.exists() or overlap.is_symlink() or
+            trust_rollback.exists() or trust_rollback.is_symlink()):
+        abort_rotation_overlap(pki, bridge, routing, network)
+    else:
+        stage.require(all(file_bytes(path / 'ca.pem', 0o444) == old_ca
+                          for path in (bridge, routing)), 'old trust not restored')
+    file_bytes(rollback, 0o600)
+    rollback.unlink()
+    certs.fsync_directory(candidate)
+    return old_ca
+
+
 def reconcile(pki, bridge, routing, state, network, label, *, source=None, force=False):
     for path, mode in ((pki, 0o700), (bridge, 0o755), (routing, 0o700), (state, 0o700)):
         directory(path, mode)
@@ -459,7 +630,17 @@ def reconcile(pki, bridge, routing, state, network, label, *, source=None, force
         ca = file_bytes(authority / 'ca.pem', 0o444)
         marker = pki / 'rotation-candidate' / 'overlap.json'
         rollback = pki / 'rotation-candidate' / 'rollback.json'
-        if rollback.exists() or rollback.is_symlink():
+        switching = pki / 'rotation-candidate' / 'switch.json'
+        switch_rollback = pki / 'rotation-candidate' / 'switch-rollback.json'
+        switch_pending = switching.exists() or switching.is_symlink()
+        if switch_rollback.exists() or switch_rollback.is_symlink():
+            stage.require(not force, 'finish rotation rollback before forcing renewal')
+            ca = abort_rotation_leaf_switch(pki, bridge, routing, network)
+            switch_pending = False
+        elif switch_pending:
+            stage.require(not force, 'finish rotation before forcing renewal')
+            ca = resume_rotation_leaf_switch(pki, bridge, routing, network)
+        elif rollback.exists() or rollback.is_symlink():
             ca = abort_rotation_overlap(pki, bridge, routing, network)
         elif marker.exists() or marker.is_symlink():
             try:
@@ -473,8 +654,27 @@ def reconcile(pki, bridge, routing, state, network, label, *, source=None, force
                       file=sys.stderr, flush=True)
             else:
                 ca = install_rotation_overlap(pki, bridge, routing, network)
-        file_bytes(authority / 'ca.key', 0o600)
-        verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
+        if switch_pending:
+            try:
+                file_bytes(authority / 'ca.key', 0o600)
+                verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem',
+                            check_time=False)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                # The independently verified active leaf can continue serving;
+                # rotation cannot be finalized without resolving key loss.
+                print('Rotation incomplete; original CA signing material unavailable.',
+                      file=sys.stderr, flush=True)
+            try:
+                candidate = pki / 'rotation-candidate'
+                file_bytes(candidate / 'ca.key', 0o600)
+                verify_pair(candidate / 'ca.pem', candidate / 'ca.key', candidate / 'ca.pem',
+                            check_time=False)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                print('Rotation incomplete; replacement CA signing material unavailable.',
+                      file=sys.stderr, flush=True)
+        else:
+            file_bytes(authority / 'ca.key', 0o600)
+            verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
         b = dict(display_id=display_id, label=label, device_source=network['device'],
                  device_bind=network['listener'], control_bind=network['control'],
                  device_port=network['device_port'], control_port=network['control_port'],
@@ -494,7 +694,8 @@ def reconcile(pki, bridge, routing, state, network, label, *, source=None, force
                     stage.require(file_bytes(target, perms, uid) == expected,
                                   'persistent configuration differs; refusing to replace it')
         # Validate/generate TLS before publishing the bridge configuration.
-        leaf(bridge, authority, network, force=force)
+        if not switch_pending:
+            leaf(bridge, authority, network, force=force)
         for path, cfg, mode, owner in ((bridge, b, 0o444, stage.BRIDGE_UID),
                                        (routing, r, 0o600, ROOT_UID)):
             atomic_file(path / 'ca.pem', ca, 0o444)
