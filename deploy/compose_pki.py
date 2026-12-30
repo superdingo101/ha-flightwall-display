@@ -413,11 +413,15 @@ def stage_rotation_leaf(pki, bridge, routing, network):
         stage.require(stat.S_ISDIR(info.st_mode) and
                       (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
                       stat.S_IMODE(info.st_mode) == 0o700, 'unsafe rotation staging')
+        stage.require({child.name for child in parent.iterdir()} == {'generation'},
+                      'unexpected rotation staging contents')
         generation = parent / 'generation'
         info = generation.lstat()
         stage.require(stat.S_ISDIR(info.st_mode) and
                       (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
                       stat.S_IMODE(info.st_mode) == 0o755, 'unsafe rotation generation')
+        stage.require({child.name for child in generation.iterdir()} == {'cert.pem', 'key.pem'},
+                      'unexpected rotation generation contents')
         stage.require(file_bytes(generation / 'cert.pem', 0o444) == cert and
                       file_bytes(generation / 'key.pem', 0o600, stage.BRIDGE_UID) == key,
                       'rotation leaf differs from candidate')

@@ -561,6 +561,19 @@ class ComposePkiTests(unittest.TestCase):
             pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
         self.assertEqual(before, self.snapshot())
 
+    def test_rotation_leaf_rejects_unexpected_staging_contents(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        unexpected = self.bridge / '.rotation-leaf/generation/unexpected'
+        unexpected.write_text('foreign')
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+
     def test_rotation_leaf_refuses_symlinked_pending_directory(self):
         self.run_setup()
         with pki.locked(self.pki):
