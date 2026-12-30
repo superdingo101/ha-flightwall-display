@@ -907,6 +907,33 @@ class ComposePkiTests(unittest.TestCase):
                 self.assertEqual(pki.verify_rotation_controller(
                     *self.paths, self.network, boot_id=boot, now=now + 8_000_000_001)['nonce'],
                     replacement['nonce'])
+                candidate_ca = pki._certificate_sha256(self.pki / 'rotation-candidate/ca.pem')
+                for confirmed, aligned in (('0' * 64, True), (candidate_ca, False)):
+                    with self.subTest(confirmed=confirmed, aligned=aligned), self.assertRaises(ValueError):
+                        pki.operator_confirmed_rotation_switch(*self.paths, self.network,
+                            ha_confirmed_ca=confirmed, ha_trust_aligned=aligned,
+                            boot_id=boot, now=now + 8_000_000_001)
+                with patch.object(pki, 'switch_rotation_leaf', side_effect=OSError):
+                    with self.assertRaises(OSError):
+                        pki.operator_confirmed_rotation_switch(*self.paths, self.network,
+                            ha_confirmed_ca=candidate_ca, ha_trust_aligned=True,
+                            boot_id=boot, now=now + 8_000_000_001)
+                with self.assertRaises(ValueError):
+                    pki.operator_confirmed_rotation_switch(*self.paths, self.network,
+                        ha_confirmed_ca=candidate_ca, ha_trust_aligned=True,
+                        boot_id=boot, now=now + 8_000_000_002)
+                third = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
+                                                     now=now + 8_000_000_003)
+                self.assertNotEqual(third['nonce'], replacement['nonce'])
+            reporter.clock = lambda: now + 9_000_000_000
+            reporter.observe(status, context, leaf_der)
+            with pki.locked(self.pki):
+                pki.operator_confirmed_rotation_switch(*self.paths, self.network,
+                    ha_confirmed_ca=candidate_ca, ha_trust_aligned=True,
+                    boot_id=boot, now=now + 9_000_000_001)
+                self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(),
+                                 (self.pki / 'rotation-candidate/cert.pem').read_bytes())
+                pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
 
     def test_controller_challenge_preflight_does_not_stage_on_missing_owner(self):
         self.run_setup()

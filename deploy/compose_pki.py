@@ -546,16 +546,21 @@ def issue_rotation_challenge(pki, bridge, routing, state, network, *, boot_id=No
             if current <= previous['expires_monotonic_ns']:
                 stage.require(all(previous[key] == value for key, value in expected.items()),
                               'active challenge belongs to a different rotation state')
-                receipt_path = state / ROTATION_RECEIPT
-                if not (receipt_path.exists() or receipt_path.is_symlink()):
-                    return previous
-                receipt = stage.strict_json(file_bytes(receipt_path, 0o600, limit=4096))
-                stage.require(type(receipt) is dict and type(receipt.get('nonce')) is str and
-                              type(receipt.get('issued_monotonic_ns')) is int,
-                              'invalid controller evidence')
-                if receipt['nonce'] != previous['nonce'] or \
-                        0 <= current - receipt['issued_monotonic_ns'] <= RECEIPT_MAX_AGE_NS:
-                    return previous
+                used = pki / 'rotation-candidate' / ('used-controller-' + previous['nonce'] + '.json')
+                if used.exists() or used.is_symlink():
+                    stage.require(file_bytes(used, 0o600) == json_bytes({'nonce': previous['nonce']}),
+                                  'invalid used-controller marker')
+                else:
+                    receipt_path = state / ROTATION_RECEIPT
+                    if not (receipt_path.exists() or receipt_path.is_symlink()):
+                        return previous
+                    receipt = stage.strict_json(file_bytes(receipt_path, 0o600, limit=4096))
+                    stage.require(type(receipt) is dict and type(receipt.get('nonce')) is str and
+                                  type(receipt.get('issued_monotonic_ns')) is int,
+                                  'invalid controller evidence')
+                    if receipt['nonce'] != previous['nonce'] or \
+                            0 <= current - receipt['issued_monotonic_ns'] <= RECEIPT_MAX_AGE_NS:
+                        return previous
     request = {**expected, 'nonce': secrets.token_hex(32), 'created_monotonic_ns': current,
                'expires_monotonic_ns': current + CHALLENGE_NS}
     if pending.exists() or pending.is_symlink():
@@ -611,6 +616,37 @@ def verify_rotation_controller(pki, bridge, routing, state, network, *, boot_id=
                   'controller evidence is invalid or stale')
     return {'nonce': request['nonce'], 'bridge_epoch': receipt['bridge_epoch'],
             'issued_monotonic_ns': receipt['issued_monotonic_ns']}
+
+
+def operator_confirmed_rotation_switch(pki, bridge, routing, state, network, *,
+                                       ha_confirmed_ca, ha_trust_aligned, boot_id=None, now=None):
+    """Internal gate for an operator-observed HA match and fresh controller proof.
+
+    The HA confirmation is an explicit statement by a trusted local operator,
+    not an authenticated machine-to-machine HA acknowledgment. Caller holds
+    the certificate lock; no public command invokes this yet.
+    """
+    candidate = pki / 'rotation-candidate'
+    stage.require(type(ha_confirmed_ca) is str and
+                  re.fullmatch(r'[0-9a-f]{64}', ha_confirmed_ca) and
+                  ha_trust_aligned is True and
+                  ha_confirmed_ca == _certificate_sha256(candidate / 'ca.pem'),
+                  'operator has not confirmed HA trust')
+    evidence = verify_rotation_controller(pki, bridge, routing, state, network,
+                                          boot_id=boot_id, now=now)
+    used = candidate / ('used-controller-' + evidence['nonce'] + '.json')
+    stage.require(not (used.exists() or used.is_symlink()), 'controller evidence already consumed')
+    # Consume evidence durably before creating switch intent. If interrupted,
+    # a new challenge is required rather than reusing the old receipt.
+    atomic_file(used, json_bytes({'nonce': evidence['nonce']}), 0o600)
+    current = time.monotonic_ns() if now is None else now
+    request = stage.strict_json(file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096))
+    stage.require(type(current) is int and type(request) is dict and
+                  request.get('nonce') == evidence['nonce'] and
+                  type(request.get('expires_monotonic_ns')) is int and
+                  0 <= current - evidence['issued_monotonic_ns'] <= RECEIPT_MAX_AGE_NS and
+                  current <= request['expires_monotonic_ns'], 'controller evidence expired')
+    return switch_rotation_leaf(pki, bridge, routing, network)
 
 
 def switch_rotation_leaf(pki, bridge, routing, network):
