@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -208,6 +209,72 @@ def leaf(bridge, authority, network, *, force=False):
     certs.fsync_directory(pending)
     remove_pending(pending)
     print('Server leaf generated or renewed; enrollment and CA unchanged.', flush=True)
+
+
+def prepare_rotation(pki, bridge, routing, network):
+    """Prepare a private candidate without changing any active trust or keys.
+
+    The caller holds the certificate lock. This is an internal building block;
+    it does not publish the candidate, update HA trust, or switch the bridge.
+    """
+    for path, mode in ((pki, 0o700), (bridge, 0o755), (routing, 0o700)):
+        directory(path, mode)
+    authority = pki / 'installation'
+    directory(authority, 0o700)
+    identity = stage.strict_json(file_bytes(authority / 'identity.json', 0o600))
+    stage.require(identity['network'] == network, 'network settings changed')
+    _, _, token = stage.enrollment(identity['display_id'], identity['label'], identity['token'])
+    expected_token = (token + '\n').encode()
+    stage.require(file_bytes(bridge / 'token', 0o600, stage.BRIDGE_UID) == expected_token and
+                  file_bytes(routing / 'token', 0o600) == expected_token,
+                  'enrollment copies differ')
+    active = file_bytes(authority / 'ca.pem', 0o444)
+    file_bytes(authority / 'ca.key', 0o600)
+    verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
+    stage.require(file_bytes(bridge / 'ca.pem', 0o444) == active and
+                  file_bytes(routing / 'ca.pem', 0o444) == active,
+                  'active CA copies differ')
+    directory(bridge / 'tls', 0o755)
+    file_bytes(bridge / 'tls/cert.pem', 0o444)
+    file_bytes(bridge / 'tls/key.pem', 0o600, stage.BRIDGE_UID)
+    verify_pair(bridge / 'tls/cert.pem', bridge / 'tls/key.pem',
+                authority / 'ca.pem', network['control'])
+    metadata = json_bytes({'active_ca_sha256': hashlib.sha256(active).hexdigest(),
+                           'display_id': identity['display_id'],
+                           'control': network['control']})
+    candidate = pki / 'rotation-candidate'
+    pending = pki / '.rotation-candidate-pending'
+    if candidate.exists() or candidate.is_symlink():
+        directory(candidate, 0o700)
+        stage.require(file_bytes(candidate / 'binding.json', 0o600) == metadata,
+                      'rotation candidate belongs to another installation')
+        file_bytes(candidate / 'ca.pem', 0o444)
+        file_bytes(candidate / 'ca.key', 0o600)
+        file_bytes(candidate / 'cert.pem', 0o444)
+        file_bytes(candidate / 'key.pem', 0o600)
+        verify_pair(candidate / 'ca.pem', candidate / 'ca.key', candidate / 'ca.pem')
+        verify_pair(candidate / 'cert.pem', candidate / 'key.pem', candidate / 'ca.pem',
+                    network['control'])
+        stage.require(file_bytes(candidate / 'ca.pem', 0o444) != active,
+                      'rotation candidate matches active CA')
+        remove_pending(pending)
+        return
+    remove_pending(pending)
+    pending.mkdir(mode=0o700)
+    work = pending / 'work'
+    work.mkdir(mode=0o700)
+    stage.generate_ca(pending)
+    stage.generate_leaf(pending, pending, network['control'], work=work)
+    work.rmdir()
+    stage.write(pending / 'binding.json', metadata, 0o600)
+    verify_pair(pending / 'ca.pem', pending / 'ca.key', pending / 'ca.pem')
+    verify_pair(pending / 'cert.pem', pending / 'key.pem', pending / 'ca.pem',
+                network['control'])
+    stage.require(file_bytes(pending / 'ca.pem', 0o444) != active,
+                  'rotation candidate matches active CA')
+    sync_files(pending)
+    os.rename(pending, candidate)
+    certs.fsync_directory(pki)
 
 
 def reconcile(pki, bridge, routing, state, network, label, *, source=None, force=False):
