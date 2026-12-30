@@ -271,6 +271,11 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
         with patch.object(entry.runtime_data._rotation_store, "async_save", side_effect=OSError):
             await entry.runtime_data.async_refresh()
         assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        # HA's Store can report a write failure only in its logs. A save that
+        # returns without persisting must not advance runtime trust either.
+        with patch.object(entry.runtime_data._rotation_store, "async_save", return_value=None):
+            await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
         await entry.runtime_data.async_refresh()
         assert entry.runtime_data.trusted_ca_sha256 == roots
         assert entry.data["ca_certificate"] == old

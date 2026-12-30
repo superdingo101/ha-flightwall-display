@@ -4,7 +4,7 @@ import hashlib
 import logging
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CoreState, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
@@ -44,6 +44,7 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         tls = status.get("tls") or {}
         roots = tls.get("trusted_ca_sha256")
         if (self._rotation_store is None or self.trusted_ca_sha256 is None
+                or self.hass.state is CoreState.stopping
                 or len(self.trusted_ca_sha256) != 1 or type(roots) is not list
                 or len(roots) != 2 or tls.get("reload_ok") is not True
                 or tls.get("active_ca_sha256") != self.trusted_ca_sha256[0]
@@ -69,11 +70,14 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
                 fresh_tls.get("active_ca_sha256") != self.trusted_ca_sha256[0] or
                 self._entry.data != snapshot):
             raise ValueError("rotation state changed during adoption")
-        await self._rotation_store.async_save({
+        record = {
             "endpoint": snapshot[CONF_ENDPOINT], "display_id": self.display_id,
             "base_ca": self.trusted_ca_sha256[0], "ca_certificate": offer,
-        })
-        if self._entry.data != snapshot:
+        }
+        await self._rotation_store.async_save(record)
+        if self.hass.state is CoreState.stopping or await self._rotation_store.async_load() != record:
+            raise ValueError("rotation trust was not saved")
+        if self.hass.state is CoreState.stopping or self._entry.data != snapshot:
             return
         self.client = client
         self.trusted_ca_sha256 = fingerprints
@@ -106,7 +110,8 @@ async def async_create_coordinator(hass: HomeAssistant, entry: ConfigEntry) -> F
         context = await hass.async_add_executor_job(
             bridge_tls_context, entry.data[CONF_ENDPOINT], entry.data.get(CONF_CA_CERTIFICATE, "")
         )
-        store = Store(hass, 1, f"{DOMAIN}_rotation_{entry.entry_id}", private=True)
+        store = Store(hass, 1, f"{DOMAIN}_rotation_{entry.entry_id}", private=True,
+                      atomic_writes=True)
         saved = await store.async_load()
         restored = False
         if saved is not None and context is not None:
