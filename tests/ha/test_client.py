@@ -278,6 +278,16 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
         await hass.async_block_till_done()
         assert entry.state == ConfigEntryState.LOADED
         assert entry.runtime_data.trusted_ca_sha256 == roots
+        # Persisted trust from a different enrollment must not follow this one.
+        await entry.runtime_data._rotation_store.async_save({
+            "endpoint": "https://127.0.0.2:18081", "display_id": enrollment.display_id,
+            "base_ca": old_fingerprint, "ca_certificate": old + new,
+        })
+        offered[0] = None
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state == ConfigEntryState.LOADED
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
     finally:
         await server.close()
 
