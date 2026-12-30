@@ -40,7 +40,7 @@ docker compose restart
 docker compose down
 ```
 
-All three services use `unless-stopped`. The controller's kernel lease is independent of Docker restart behavior; the bridge always starts idle after restart, with stable enrollment. `down` removes the service containers but keeps all four volumes. Users manage their own backups. The four volumes contain credentials, the CA private key, and routing ownership state; protect any backups and retain the matching Compose and environment files. Version upgrades and rollback have not yet been physically verified. For a future supported upgrade, consult that release's compatibility notes before changing the tag:
+All three services use `unless-stopped`. The controller's kernel lease is independent of Docker restart behavior; the bridge always starts idle after restart, with stable enrollment. `down` removes the service containers but keeps all four volumes. Users manage their own backups. The four volumes contain credentials, the CA private key, and routing ownership state; protect any backups and retain the matching Compose and environment files. The owner reported a successful rc.2-to-v0.1.0 upgrade and subsequent message and flight display; installation output and image digests were not captured. Rollback has not been physically verified. For a future supported upgrade, consult that release's compatibility notes before changing the tag:
 
 ```sh
 docker compose pull
@@ -82,6 +82,6 @@ This transfers the display ID, token and CA key/certificate without modifying th
 
 The owner tested fresh and imported Compose installations on an arm64 gateway with a FlightWall Mini and disposable HA: display, replacement, expiry and clear, normal-flight recovery, graceful restart, bridge stop/restart, abrupt controller stop and forced leaf renewal. Earlier bounded laboratory tests covered bridge/controller crashes and control outage. These are limited observations, not a compatibility or uptime guarantee.
 
-Outstanding work includes investigating intermittent hostname-scope warnings, a supported CA rotation procedure, version-compatible upgrade/rollback, longer operation and independent external testing. Physical renewal tests did not independently measure the active revision or deadline. User-managed backup is outside the project's operation; safeguard your volumes and credentials.
+Outstanding work includes investigating intermittent hostname-scope warnings, a supported CA rotation procedure, version-compatible rollback, longer operation and independent external testing. Physical renewal tests did not independently measure the active revision or deadline. User-managed backup is outside the project's operation; safeguard your volumes and credentials.
 
 For the detailed release plan see [development status](development-status.md) and the [roadmap](roadmap.md).
