@@ -286,6 +286,33 @@ class ComposePkiTests(unittest.TestCase):
         self.assertFalse(pending.exists())
         self.assertEqual(original, self.snapshot())
 
+    def test_discard_partial_candidate_cleanup_recovers_on_prepare(self):
+        self.run_setup()
+        original = self.snapshot()
+        candidate = self.pki / 'rotation-candidate'
+        pending = self.pki / '.rotation-candidate-pending'
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            old_candidate = (candidate / 'ca.pem').read_bytes()
+            real_rmtree = pki.shutil.rmtree
+
+            def partially_remove(path):
+                if Path(path) == pending:
+                    (pending / 'ca.key').unlink()
+                    raise OSError('simulated power loss')
+                return real_rmtree(path)
+
+            with patch.object(pki.shutil, 'rmtree', side_effect=partially_remove):
+                with self.assertRaises(OSError):
+                    pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+            self.assertFalse(candidate.exists())
+            self.assertTrue(pending.is_dir())
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertFalse(pending.exists())
+        self.assertNotEqual((candidate / 'ca.pem').read_bytes(), old_candidate)
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), original['bridge/ca.pem'])
+        self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), original['bridge/tls/cert.pem'])
+
     def test_rotation_candidate_retries_interrupted_generation(self):
         self.run_setup()
         before = self.snapshot()
