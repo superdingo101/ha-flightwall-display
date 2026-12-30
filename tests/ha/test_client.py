@@ -267,7 +267,8 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
     state = DisplayState()
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca.read_text())).hexdigest()
     tls = {"leaf_expires_at": 1900000000, "ca_expires_at": 1900000000,
-           "reload_ok": True, "trusted_ca_sha256": [fingerprint]}
+           "reload_ok": True, "trusted_ca_sha256": [fingerprint],
+           "active_ca_sha256": fingerprint}
     control, data = make_apps(enrollment, state, tls_status=lambda: tls)
     server = TestServer(control)
     await server.start_server(ssl=context)
@@ -288,6 +289,7 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         next_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_ca.read_text())).hexdigest()
         assert hass.states.get(health_id).attributes["ha_trusted_ca_sha256"] == sorted([fingerprint, next_fingerprint])
         assert hass.states.get(health_id).attributes["bridge_trusted_ca_sha256"] == [fingerprint]
+        assert hass.states.get(health_id).attributes["bridge_active_ca_sha256"] == fingerprint
         assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is False
         tls["trusted_ca_sha256"] = sorted([fingerprint, next_fingerprint])
         await entry.runtime_data.async_refresh()
@@ -333,6 +335,18 @@ async def test_reject_malformed_ca_fingerprints(fingerprints):
     enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
     tls = {"reload_ok": True, "leaf_expires_at": 1800000000,
            "ca_expires_at": 1900000000, "trusted_ca_sha256": fingerprints}
+    control, _ = make_apps(enrollment, tls_status=lambda: tls)
+    async with TestServer(control) as server, aiohttp.ClientSession() as session:
+        with pytest.raises(BridgeIncompatible):
+            await BridgeClient(session, str(server.make_url("/")), TOKEN).status(enrollment.display_id)
+
+
+@pytest.mark.parametrize("active", [None, "abc", "b" * 64, "A" * 64, True])
+async def test_reject_active_ca_outside_trust_bundle(active):
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    tls = {"reload_ok": True, "leaf_expires_at": 1800000000,
+           "ca_expires_at": 1900000000, "trusted_ca_sha256": ["a" * 64],
+           "active_ca_sha256": active}
     control, _ = make_apps(enrollment, tls_status=lambda: tls)
     async with TestServer(control) as server, aiohttp.ClientSession() as session:
         with pytest.raises(BridgeIncompatible):

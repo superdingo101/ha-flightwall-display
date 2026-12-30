@@ -126,11 +126,13 @@ class HotReloadTests(unittest.TestCase):
         self.assertTrue(self.reload.status()['reload_ok'])
         self.assertEqual(self.reload.status()['trusted_ca_sha256'],
                          sorted([fingerprint(old_ca), fingerprint(new_ca)]))
+        self.assertEqual(self.reload.status()['active_ca_sha256'], fingerprint(old_ca))
         certificates.exchange(self.active, next_leaf)
         new_trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         new_trust.load_verify_locations(cadata=new_ca.decode())
         self.assertEqual(handshake(self.reload.listener, new_trust, self.ip)[0], self.peer(self.active))
         self.assertTrue(self.reload.status()['reload_ok'])
+        self.assertEqual(self.reload.status()['active_ca_sha256'], fingerprint(new_ca))
         publish(new_ca)
         self.assertEqual(handshake(self.reload.listener, new_trust, self.ip)[0], self.peer(self.active))
         self.assertTrue(self.reload.status()['reload_ok'])

@@ -107,6 +107,7 @@ class FlightWallTLSHealth(CoordinatorEntity[FlightWallCoordinator], SensorEntity
                    if tls.get("reload_ok") is True and bridge_roots and ha_roots else None)
         return {
             "bridge_trusted_ca_sha256": bridge_roots,
+            "bridge_active_ca_sha256": tls.get("active_ca_sha256"),
             "ha_trusted_ca_sha256": ha_roots,
             "ha_bridge_ca_trust_aligned": aligned,
         }

@@ -260,6 +260,11 @@ class BridgeClient:
                            for item in fingerprints)
                     or fingerprints != sorted(set(fingerprints))):
                 raise BridgeIncompatible("Invalid bridge TLS diagnostics")
+        if tls and "active_ca_sha256" in tls:
+            active = tls["active_ca_sha256"]
+            if (type(active) is not str or re.fullmatch(r"[0-9a-f]{64}", active) is None
+                    or active not in tls.get("trusted_ca_sha256", [])):
+                raise BridgeIncompatible("Invalid bridge TLS diagnostics")
         return result
 
     async def _mutate(self, display_id, method, fields):

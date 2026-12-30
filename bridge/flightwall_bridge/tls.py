@@ -91,17 +91,19 @@ class ReloadableTLS:
                 candidate = _context(base / "cert.pem", base / "key.pem")
                 certs, roots = flightwall_trust.contexts(ca_data)
                 matches = []
-                for trust in roots:
+                fingerprints = [hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
+                                for cert in certs]
+                for fingerprint, trust in zip(fingerprints, roots):
                     try:
-                        matches.append(verified_metadata(candidate, trust, self.address))
+                        matches.append((fingerprint, verified_metadata(candidate, trust, self.address)))
                     except ssl.SSLError:
                         continue
                 if len(matches) != 1:
                     raise ValueError("local TLS generation has no unique trusted CA")
-                matches[0]['trusted_ca_sha256'] = sorted(
-                    hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
-                    for cert in certs)
-                self.active, self.metadata, self.ca_data = candidate, matches[0], ca_data
+                active_ca, metadata = matches[0]
+                metadata['active_ca_sha256'] = active_ca
+                metadata['trusted_ca_sha256'] = sorted(fingerprints)
+                self.active, self.metadata, self.ca_data = candidate, metadata, ca_data
                 self.reload_ok = True
             finally:
                 os.close(fd)
