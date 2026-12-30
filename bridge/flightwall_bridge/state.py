@@ -17,6 +17,7 @@ MAX_TTL = 3600
 RETRY_WINDOW = 120
 MAX_OPERATIONS = 128
 CONTACT_TIMEOUT = 35
+DELIVERY_GRACE = 120
 EMPTY = encode_empty()
 
 
@@ -63,6 +64,8 @@ class DisplayState:
         self.revision = 0
         self._payload = EMPTY
         self._deadline: float | None = None
+        self._delivery_deadline: float | None = None
+        self._current_delivered = False
         self._last_contact: float | None = None
         self._last_served: int | None = None
         self._operations: dict[str, _Operation] = {}
@@ -70,9 +73,14 @@ class DisplayState:
 
     def expire(self) -> None:
         now = self._clock()
-        if self._deadline is not None and now >= self._deadline:
+        if self._deadline is not None and (
+            now >= self._delivery_deadline
+            or (now >= self._deadline and self._current_delivered)
+        ):
             self.revision += 1
             self._deadline = None
+            self._delivery_deadline = None
+            self._current_delivered = False
             self._payload = EMPTY
         for key, op in tuple(self._operations.items()):
             if now >= op.expires:
@@ -89,6 +97,12 @@ class DisplayState:
             "remaining_seconds": (
                 max(0, self._deadline - now) if self._deadline is not None else 0
             ),
+            "routing_remaining_seconds": (
+                min(MAX_TTL, max(0, (self._deadline if self._current_delivered
+                                      else self._delivery_deadline) - now))
+                if self._deadline is not None else 0
+            ),
+            "delivery_pending": self._deadline is not None and not self._current_delivered,
             "last_served_revision": self._last_served,
             "contact_age_seconds": age,
             "device_online": age is not None and age <= CONTACT_TIMEOUT,
@@ -100,6 +114,9 @@ class DisplayState:
 
     def record_served(self, revision: int) -> None:
         self._last_contact = self._clock()
+        self.expire()
+        if revision == self.revision and self._deadline is not None:
+            self._current_delivered = True
         # Concurrent responses can complete out of order.
         if self._last_served is None or revision > self._last_served:
             self._last_served = revision
@@ -159,8 +176,11 @@ class DisplayState:
         self.revision += 1
         self._payload = payload
         self._deadline = now + ttl if ttl is not None else None
+        self._delivery_deadline = self._deadline + DELIVERY_GRACE if ttl is not None else None
+        self._current_delivered = False
         receipt = Receipt(self.epoch, self.revision)
         self._operations[operation_id] = _Operation(
             digest, now + RETRY_WINDOW, receipt
         )
         return receipt
+
