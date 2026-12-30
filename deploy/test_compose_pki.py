@@ -211,3 +211,12 @@ class ComposePkiTests(unittest.TestCase):
         with pki.locked(self.pki), self.assertRaises((ValueError, OSError)):
             pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
         self.assertEqual(before, self.snapshot())
+
+    def test_rotation_refuses_incorrect_directory_mode_without_changing_it(self):
+        self.run_setup()
+        self.bridge.chmod(0o700)
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(self.bridge.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(before, self.snapshot())
