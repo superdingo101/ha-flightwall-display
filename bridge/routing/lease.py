@@ -152,8 +152,10 @@ class DnsScope:
             if self.reported != report:
                 self.reported = report
                 print(f'API hostname scope available: {len(self.addresses)} public addresses'
-                      if self.addresses else f'API hostname scope unavailable ({reason}); normal routing',
+                      if self.addresses else 'API hostname scope unavailable; normal routing',
                       flush=True)
+                if not self.addresses:
+                    print(f'API hostname lookup failure category: {reason}', flush=True)
         if self.clock() >= self.deadline:
             return (), 0
         return self.addresses, self.deadline
