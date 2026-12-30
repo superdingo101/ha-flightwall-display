@@ -298,6 +298,11 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         await hass.async_block_till_done()
         assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is True
         assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] == leaf_fingerprint
+        tls["leaf_sha256"] = "0" * 64
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] is None
+        tls["leaf_sha256"] = leaf_fingerprint
         tls["reload_ok"] = False
         await entry.runtime_data.async_refresh()
         await hass.async_block_till_done()
