@@ -86,7 +86,7 @@
         },
         "duration": {
           "name": "Duration",
-          "description": "Desired message lifetime in seconds, independent of physical delivery."
+          "description": "Minimum message lifetime in seconds. If no device poll is served during that time, wait up to two additional minutes. A served poll does not confirm the display rendered the message."
         }
       }
     },
