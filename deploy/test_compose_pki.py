@@ -1,5 +1,6 @@
 """Exercise real crypto, volume permissions and interrupted transactions."""
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import ssl
@@ -865,6 +866,32 @@ class ComposePkiTests(unittest.TestCase):
                                                           now=now + 1_000_000_001)
                 self.assertEqual(evidence['nonce'], request['nonce'])
                 self.assertEqual(evidence['bridge_epoch'], epoch)
+                pending_ca = self.pki / '.rotation-candidate-pending'
+                pending_leaf = self.bridge / '.rotation-leaf-pending'
+                for pending in (pending_ca, pending_leaf):
+                    pending.mkdir(mode=0o700)
+                    (pending / 'sentinel').write_text('preserve')
+                before_verification = self.snapshot()
+                pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
+                                               now=now + 1_000_000_001)
+                self.assertEqual(before_verification, self.snapshot())
+                for pending in (pending_ca, pending_leaf):
+                    pki.remove_pending(pending)
+                with self.assertRaises(ValueError):
+                    pki.verify_rotation_controller(*self.paths, self.network, boot_id=str(uuid4()),
+                                                   now=now + 1_000_000_001)
+                receipt_path = self.state / pki.ROTATION_RECEIPT
+                original_receipt = receipt_path.read_bytes()
+                for change in ({'version': True}, {'bridge_epoch': 'invalid'},
+                               {'issued_monotonic_ns': now + 2_000_000_000},
+                               {'roots': list(reversed(request['roots']))}, {'unexpected': True}):
+                    malformed = json.loads(original_receipt)
+                    malformed.update(change)
+                    receipt_path.write_text(json.dumps(malformed))
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
+                                                       now=now + 1_000_000_001)
+                receipt_path.write_bytes(original_receipt)
                 with self.assertRaises(ValueError):
                     pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
                                                    now=now + 7_000_000_000)
