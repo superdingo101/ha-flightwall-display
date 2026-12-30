@@ -220,7 +220,7 @@ class BridgeClient:
                 except (OSError, asyncio.TimeoutError):
                     pass
 
-    async def _request(self, method, path, body=None) -> dict:
+    async def _request(self, method, path, body=None, *, optional_not_found=False) -> dict | None:
         try:
             async with self._session.request(
                 method,
@@ -237,6 +237,8 @@ class BridgeClient:
                 if response.status == 409:
                     raise BridgeConflict("Bridge state changed; retry as a new action")
                 if response.status == 404:
+                    if optional_not_found:
+                        return None
                     raise BridgeIncompatible("Display or API not found")
                 if response.status == 429:
                     raise BridgeError("Bridge operation rate limit reached")
@@ -271,6 +273,31 @@ class BridgeClient:
         if type(displays) is not list or len(displays) != 1:
             raise BridgeIncompatible("This test integration requires exactly one enrolled display")
         return _descriptor(displays[0])
+
+    async def rotation_offer(self, display_id: str, current_ca: str) -> str | None:
+        """Fetch an additive offer through the existing explicitly trusted TLS connection."""
+        if not _uuid(display_id):
+            raise BridgeIncompatible("Invalid display identity")
+        try:
+            current_context = await asyncio.to_thread(bridge_tls_context, self._endpoint, current_ca)
+        except ValueError:
+            raise BridgeIncompatible("Explicit current trust required for CA rotation") from None
+        if (self._tls_context is None or current_context is None
+                or set(self._tls_context.get_ca_certs(binary_form=True)) !=
+                   set(current_context.get_ca_certs(binary_form=True))):
+            raise BridgeIncompatible("Explicit current trust required for CA rotation")
+        result = await self._request("GET", f"/v1/displays/{display_id}/rotation/ca",
+                                     optional_not_found=True)
+        if result is None:
+            return None
+        if set(result) != {"ca_certificate"} or type(result["ca_certificate"]) is not str:
+            raise BridgeIncompatible("Invalid CA rotation offer")
+        try:
+            await asyncio.to_thread(additive_rotation_context, self._endpoint, current_ca,
+                                    result["ca_certificate"])
+        except ValueError:
+            raise BridgeIncompatible("Invalid CA rotation offer") from None
+        return result["ca_certificate"]
 
     async def status(self, display_id: str) -> dict:
         if not _uuid(display_id):

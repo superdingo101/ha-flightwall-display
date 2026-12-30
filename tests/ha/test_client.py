@@ -199,6 +199,38 @@ def test_automatic_rotation_only_adds_to_explicit_existing_trust(tmp_path):
         additive_rotation_context("http://127.0.0.1:18081", old, old + new)
 
 
+async def test_rotation_offer_uses_existing_verified_connection(tmp_path):
+    cert, key, ca = _certificates(tmp_path)
+    new_dir = tmp_path / "replacement"
+    new_dir.mkdir()
+    _, _, new_ca = _certificates(new_dir)
+    old, new = ca.read_text(), new_ca.read_text()
+    offer = [old + new]
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(cert, key)
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    control, _ = make_apps(enrollment, tls_rotation_bundle=lambda: offer[0])
+    server = TestServer(control)
+    await server.start_server(ssl=server_context)
+    try:
+        endpoint = str(server.make_url("/"))
+        context = bridge_tls_context(endpoint, old)
+        async with aiohttp.ClientSession() as session:
+            client = BridgeClient(session, endpoint, TOKEN, context)
+            assert await client.rotation_offer(enrollment.display_id, old) == old + new
+            offer[0] = new
+            with pytest.raises(BridgeIncompatible):
+                await client.rotation_offer(enrollment.display_id, old)
+            offer[0] = None
+            assert await client.rotation_offer(enrollment.display_id, old) is None
+            with pytest.raises(BridgeIncompatible):
+                await client.rotation_offer(enrollment.display_id, new)
+            with pytest.raises(BridgeIncompatible):
+                await client.rotation_offer("../health", old)
+    finally:
+        await server.close()
+
+
 def test_ca_validation(tmp_path):
     leaf, key, ca = _certificates(tmp_path)
     pem = ca.read_text()
