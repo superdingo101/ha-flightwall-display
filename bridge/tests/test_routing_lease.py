@@ -204,6 +204,19 @@ class StatusClientTests(unittest.TestCase):
         self.assertEqual(self.client(token='b' * 43).read(), 0)
         self.assertEqual(self.client(display_id=str(uuid4())).read(), 0)
 
+    def test_optional_attestation_receives_verified_peer_and_does_not_change_lease(self):
+        import ssl
+        client = self.client()
+        proof = Mock()
+        client.attestor = proof
+        self.assertEqual(client.read(), 5000)
+        status, context, peer = proof.observe.call_args.args
+        self.assertEqual(status['id'], self.display_id)
+        self.assertIs(context, client.ssl_context)
+        self.assertEqual(peer, ssl.PEM_cert_to_DER_cert(Path(self.cert).read_text()))
+        proof.observe.side_effect = ValueError('malformed local challenge')
+        self.assertEqual(client.read(), 5000)
+
     def test_tls_hostname_mismatch(self):
         import ssl
         with self.assertRaises(ssl.SSLCertVerificationError):

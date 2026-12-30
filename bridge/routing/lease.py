@@ -245,8 +245,9 @@ def lease_for(status, display_id, elapsed):
 
 
 class StatusClient:
-    def __init__(self, config):
+    def __init__(self, config, *, attestor=None):
         self.config = config
+        self.attestor = attestor
         self.ssl_context = None
         self._ca_data = None
         self._refresh_trust()
@@ -289,6 +290,7 @@ class StatusClient:
                 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/json',
                 'Connection': 'close',
             })
+            peer_leaf = conn.sock.getpeercert(binary_form=True) if conn.sock else None
             response = conn.getresponse()
             if response.status != 200 or response.getheader('Content-Type', '').split(';')[0] != 'application/json':
                 return 0
@@ -304,6 +306,13 @@ class StatusClient:
             if len(data) > MAX_STATUS:
                 return 0
             status = strict_json(data)
+            if self.attestor is not None:
+                try:
+                    self.attestor.observe(status, self.ssl_context, peer_leaf)
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    # Proof is optional. Bad or incomplete local maintenance
+                    # state must not change ordinary routing decisions.
+                    pass
             return lease_for(status, cfg.display_id, time.monotonic() - start)
         finally:
             conn.close()
