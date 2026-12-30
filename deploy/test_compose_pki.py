@@ -220,3 +220,115 @@ class ComposePkiTests(unittest.TestCase):
             pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
         self.assertEqual(self.bridge.stat().st_mode & 0o777, 0o700)
         self.assertEqual(before, self.snapshot())
+
+    def test_rotation_overlap_preserves_identity_and_active_leaf(self):
+        self.run_setup()
+        original = self.snapshot()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            bundle = pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), bundle)
+        self.assertEqual((self.routing / 'ca.pem').read_bytes(), bundle)
+        after = self.snapshot()
+        for path, value in original.items():
+            if path not in ('bridge/ca.pem', 'routing/ca.pem'):
+                self.assertEqual(after[path], value, path)
+        self.run_setup()
+        self.assertEqual(after, self.snapshot())
+
+    def test_rotation_overlap_recovers_at_each_volume_boundary(self):
+        for fail_after in (0, 1, 2):
+            with self.subTest(fail_after=fail_after):
+                # Use isolated fixtures for each interrupted transaction.
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+                    for path in paths:
+                        path.mkdir()
+                    pki.reconcile(*paths, self.network, 'Synthetic display')
+                    original_leaf = (paths[1] / 'tls/cert.pem').read_bytes()
+                    with pki.locked(paths[0]):
+                        pki.prepare_rotation(paths[0], paths[1], paths[2], self.network)
+                    calls = [0]
+                    original = pki._replace_overlap
+
+                    def interrupted(*args):
+                        if calls[0] == fail_after:
+                            raise OSError('simulated interruption')
+                        calls[0] += 1
+                        original(*args)
+                        if calls[0] == fail_after and fail_after == 2:
+                            raise OSError('simulated interruption')
+
+                    with patch.object(pki, '_replace_overlap', side_effect=interrupted):
+                        with pki.locked(paths[0]), self.assertRaises(OSError):
+                            pki.install_rotation_overlap(paths[0], paths[1], paths[2], self.network)
+                    self.assertTrue((paths[0] / 'rotation-candidate/overlap.json').is_file())
+                    pki.reconcile(*paths, self.network, 'Synthetic display')
+                    expected = ((paths[0] / 'installation/ca.pem').read_bytes() +
+                                (paths[0] / 'rotation-candidate/ca.pem').read_bytes())
+                    self.assertEqual((paths[1] / 'ca.pem').read_bytes(), expected)
+                    self.assertEqual((paths[2] / 'ca.pem').read_bytes(), expected)
+                    self.assertEqual((paths[1] / 'tls/cert.pem').read_bytes(), original_leaf)
+
+    def test_rotation_overlap_refuses_unknown_volume_generation(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        ca = self.routing / 'ca.pem'
+        ca.unlink()
+        stage.write(ca, b'foreign', 0o444)
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((self.pki / 'rotation-candidate/overlap.json').exists())
+
+    def test_rotation_overlap_rejects_changed_service_config_before_writes(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        config = self.routing / 'routing.json'
+        config.write_text('{}\n')
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((self.pki / 'rotation-candidate/overlap.json').exists())
+
+    def test_rotation_overlap_recovers_during_atomic_replacement(self):
+        for failure in ('pending-written', 'target-replaced'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+                for path in paths:
+                    path.mkdir()
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                with pki.locked(paths[0]):
+                    pki.prepare_rotation(paths[0], paths[1], paths[2], self.network)
+                if failure == 'pending-written':
+                    original = stage.write
+
+                    def fail_write(path, *args):
+                        original(path, *args)
+                        if path.name == '.ca.pem.rotation-pending':
+                            raise OSError('interrupted after pending write')
+
+                    fault = patch.object(stage, 'write', side_effect=fail_write)
+                else:
+                    original = os.replace
+
+                    def fail_replace(source, target):
+                        original(source, target)
+                        if Path(source).name == '.ca.pem.rotation-pending':
+                            raise OSError('interrupted after replacement')
+
+                    fault = patch.object(os, 'replace', side_effect=fail_replace)
+                with fault, pki.locked(paths[0]), self.assertRaises(OSError):
+                    pki.install_rotation_overlap(paths[0], paths[1], paths[2], self.network)
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                expected = ((paths[0] / 'installation/ca.pem').read_bytes() +
+                            (paths[0] / 'rotation-candidate/ca.pem').read_bytes())
+                self.assertEqual((paths[1] / 'ca.pem').read_bytes(), expected)
+                self.assertEqual((paths[2] / 'ca.pem').read_bytes(), expected)
+                self.assertFalse((paths[1] / '.ca.pem.rotation-pending').exists())

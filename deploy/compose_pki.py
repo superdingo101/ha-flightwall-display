@@ -211,7 +211,7 @@ def leaf(bridge, authority, network, *, force=False):
     print('Server leaf generated or renewed; enrollment and CA unchanged.', flush=True)
 
 
-def prepare_rotation(pki, bridge, routing, network):
+def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False):
     """Prepare a private candidate without changing any active trust or keys.
 
     The caller holds the certificate lock. This is an internal building block;
@@ -230,17 +230,26 @@ def prepare_rotation(pki, bridge, routing, network):
     check_directory(authority, 0o700)
     identity = stage.strict_json(file_bytes(authority / 'identity.json', 0o600))
     stage.require(identity['network'] == network, 'network settings changed')
-    _, _, token = stage.enrollment(identity['display_id'], identity['label'], identity['token'])
+    display_id, label, token = stage.enrollment(
+        identity['display_id'], identity['label'], identity['token'])
     expected_token = (token + '\n').encode()
     stage.require(file_bytes(bridge / 'token', 0o600, stage.BRIDGE_UID) == expected_token and
                   file_bytes(routing / 'token', 0o600) == expected_token,
                   'enrollment copies differ')
+    bridge_config = dict(display_id=display_id, label=label, device_source=network['device'],
+                         device_bind=network['listener'], control_bind=network['control'],
+                         device_port=network['device_port'], control_port=network['control_port'],
+                         token_file='/config/token', tls_cert='/config/tls/cert.pem',
+                         tls_key='/config/tls/key.pem', tls_ca='/config/ca.pem')
+    routing_config = dict(**network, display_id=display_id, api_hostname=stage.API_HOST,
+                          ca_file='/config/ca.pem', token_file='/config/token')
+    stage.require(file_bytes(bridge / 'bridge.json', 0o444) == json_bytes(bridge_config) and
+                  file_bytes(routing / 'routing.json', 0o600) == json_bytes(routing_config),
+                  'service configuration differs')
     active = file_bytes(authority / 'ca.pem', 0o444)
     file_bytes(authority / 'ca.key', 0o600)
     verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
-    stage.require(file_bytes(bridge / 'ca.pem', 0o444) == active and
-                  file_bytes(routing / 'ca.pem', 0o444) == active,
-                  'active CA copies differ')
+    copies = [file_bytes(path / 'ca.pem', 0o444) for path in (bridge, routing)]
     check_directory(bridge / 'tls', 0o755)
     file_bytes(bridge / 'tls/cert.pem', 0o444)
     file_bytes(bridge / 'tls/key.pem', 0o600, stage.BRIDGE_UID)
@@ -264,8 +273,13 @@ def prepare_rotation(pki, bridge, routing, network):
                     network['control'])
         stage.require(file_bytes(candidate / 'ca.pem', 0o444) != active,
                       'rotation candidate matches active CA')
+        new_ca = file_bytes(candidate / 'ca.pem', 0o444)
+        accepted = (active, active + new_ca) if resume_overlap else (active,)
+        stage.require(all(copy in accepted for copy in copies), 'active CA copies differ')
         remove_pending(pending)
-        return
+        return active, new_ca
+    stage.require(not resume_overlap and all(copy == active for copy in copies),
+                  'active CA copies differ')
     remove_pending(pending)
     pending.mkdir(mode=0o700)
     work = pending / 'work'
@@ -282,6 +296,49 @@ def prepare_rotation(pki, bridge, routing, network):
     sync_files(pending)
     os.rename(pending, candidate)
     certs.fsync_directory(pki)
+    return active, file_bytes(candidate / 'ca.pem', 0o444)
+
+
+def _replace_overlap(path, previous, replacement):
+    """Publish only an expected trust transition on this one volume."""
+    pending = path.with_name('.' + path.name + '.rotation-pending')
+    current = file_bytes(path, 0o444)
+    stage.require(current in (previous, replacement), 'unexpected CA generation')
+    if pending.exists() or pending.is_symlink():
+        info = pending.lstat()
+        stage.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                      (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                      not stat.S_IMODE(info.st_mode) & 0o222,
+                      'unsafe rotation pending file')
+        pending.unlink()
+        certs.fsync_directory(path.parent)
+    if current == replacement:
+        return
+    stage.write(pending, replacement, 0o444)
+    fd = os.open(pending, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(pending, path)
+    certs.fsync_directory(path.parent)
+
+
+def install_rotation_overlap(pki, bridge, routing, network):
+    """Install old+new trust, resuming an interrupted operation under the lock.
+
+    This does not switch the server leaf or claim that HA adopted new trust.
+    """
+    marker = pki / 'rotation-candidate' / 'overlap.json'
+    resume = marker.exists() or marker.is_symlink()
+    old, new = prepare_rotation(pki, bridge, routing, network, resume_overlap=resume)
+    expected = json_bytes({'old_ca_sha256': hashlib.sha256(old).hexdigest(),
+                           'new_ca_sha256': hashlib.sha256(new).hexdigest()})
+    # Journal is durable before either independently mounted volume changes.
+    atomic_file(marker, expected, 0o600)
+    for path in (bridge, routing):
+        _replace_overlap(path / 'ca.pem', old, old + new)
+    return old + new
 
 
 def reconcile(pki, bridge, routing, state, network, label, *, source=None, force=False):
@@ -297,6 +354,9 @@ def reconcile(pki, bridge, routing, state, network, label, *, source=None, force
         ca = file_bytes(authority / 'ca.pem', 0o444)
         file_bytes(authority / 'ca.key', 0o600)
         verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
+        marker = pki / 'rotation-candidate' / 'overlap.json'
+        if marker.exists() or marker.is_symlink():
+            ca = install_rotation_overlap(pki, bridge, routing, network)
         b = dict(display_id=display_id, label=label, device_source=network['device'],
                  device_bind=network['listener'], control_bind=network['control'],
                  device_port=network['device_port'], control_port=network['control_port'],
