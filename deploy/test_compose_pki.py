@@ -1106,6 +1106,9 @@ class ComposePkiTests(unittest.TestCase):
                     *self.paths, self.network, boot_id=boot, now=now + 11_000_000_001,
                     after_switch=True)['nonce'], post['nonce'])
                 pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
+                pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+                self.assertFalse((self.pki / 'rotation-candidate').exists())
+                self.assertFalse((self.bridge / '.rotation-leaf').exists())
 
     def test_controller_challenge_preflight_does_not_stage_on_missing_owner(self):
         self.run_setup()
