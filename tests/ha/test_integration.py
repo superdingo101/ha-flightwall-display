@@ -114,6 +114,7 @@ async def test_actions_entities_and_expiry(hass, local_bridge):
     }, blocking=True)
     assert state.status()["desired_state"] == "message"
     assert state.status()["last_served_revision"] is None
+    assert hass.states.get(desired).attributes["delivery_pending"] is True
     record = (await poll(device_client))["f"][0]
     assert record["orig"] == "ABCDEFGHIJKLMNOPQRST"
     assert record["ac_name"] == "01234567890123456789"
@@ -122,6 +123,7 @@ async def test_actions_entities_and_expiry(hass, local_bridge):
     assert hass.states.get(contact).state == "on"
     observed = hass.states.get(desired)
     assert observed.state == "message"
+    assert observed.attributes["delivery_pending"] is False
     assert observed.attributes["revision"] == observed.attributes["last_served_revision"]
     assert "ABCDEFGHIJKLMNOPQRST" not in str(observed)
 
