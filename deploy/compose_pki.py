@@ -491,24 +491,30 @@ def _rotation_state_directory(state):
                   stat.S_IMODE(info.st_mode) == 0o700, 'invalid routing state directory')
 
 
-def _rotation_challenge_expected(pki, bridge, routing, state, network, boot, *, validate_only=False):
+def _rotation_challenge_expected(pki, bridge, routing, state, network, boot, *, validate_only=False,
+                                 after_switch=False):
     _rotation_state_directory(state)
     identity = stage.strict_json(file_bytes(pki / 'installation/identity.json', 0o600))
     owner = file_bytes(state / 'owner-id', 0o600, limit=32).decode('ascii')
     stage.require(re.fullmatch(r'[0-9a-f]{32}', owner) is not None, 'invalid routing ownership')
     stage.require(type(boot) is str and str(uuid.UUID(boot)) == boot, 'invalid host boot identity')
-    stage_rotation_leaf(pki, bridge, routing, network, validate_only=validate_only)
+    if after_switch:
+        _, _, active, _, old_leaf, _ = _rotation_leaf_switch_state(pki, bridge, routing, network)
+        stage.require(old_leaf != active, 'replacement leaf is not active')
+    else:
+        stage_rotation_leaf(pki, bridge, routing, network, validate_only=validate_only)
     old_ca = _certificate_sha256(pki / 'installation/ca.pem')
     new_ca = _certificate_sha256(pki / 'rotation-candidate/ca.pem')
     expected = {'version': 1, 'display_id': identity['display_id'], 'boot_id': boot,
                 'owner_id': owner, 'roots': sorted([old_ca, new_ca]),
                 'leaf_sha256': _certificate_sha256(bridge / 'tls/cert.pem'),
-                'active_ca_sha256': old_ca}
+                'active_ca_sha256': new_ca if after_switch else old_ca}
     stage.require(old_ca != new_ca, 'rotation roots must differ')
     return expected
 
 
-def issue_rotation_challenge(pki, bridge, routing, state, network, *, boot_id=None, now=None):
+def issue_rotation_challenge(pki, bridge, routing, state, network, *, boot_id=None, now=None,
+                             after_switch=False):
     """Issue or resume one short-lived local controller challenge under lock.
 
     This reports no HA adoption and does not switch an active certificate.
@@ -517,7 +523,9 @@ def issue_rotation_challenge(pki, bridge, routing, state, network, *, boot_id=No
     current = time.monotonic_ns() if now is None else now
     stage.require(type(current) is int and 0 <= current <= (2**63 - 1) - CHALLENGE_NS,
                   'invalid monotonic clock')
-    expected = _rotation_challenge_expected(pki, bridge, routing, state, network, boot)
+    stage.require(type(after_switch) is bool, 'invalid rotation phase')
+    expected = _rotation_challenge_expected(pki, bridge, routing, state, network, boot,
+                                            after_switch=after_switch)
     path = state / ROTATION_CHALLENGE
     pending = state / ('.' + ROTATION_CHALLENGE + '.pending')
     if path.exists() or path.is_symlink():
@@ -544,13 +552,13 @@ def issue_rotation_challenge(pki, bridge, routing, state, network, *, boot_id=No
         if previous['boot_id'] == boot:
             stage.require(current >= previous['created_monotonic_ns'], 'monotonic clock moved backwards')
             if current <= previous['expires_monotonic_ns']:
-                stage.require(all(previous[key] == value for key, value in expected.items()),
-                              'active challenge belongs to a different rotation state')
                 used = pki / 'rotation-candidate' / ('used-controller-' + previous['nonce'] + '.json')
                 if used.exists() or used.is_symlink():
                     stage.require(file_bytes(used, 0o600) == json_bytes({'nonce': previous['nonce']}),
                                   'invalid used-controller marker')
                 else:
+                    stage.require(all(previous[key] == value for key, value in expected.items()),
+                                  'active challenge belongs to a different rotation state')
                     receipt_path = state / ROTATION_RECEIPT
                     if not (receipt_path.exists() or receipt_path.is_symlink()):
                         return previous
@@ -582,13 +590,15 @@ def issue_rotation_challenge(pki, bridge, routing, state, network, *, boot_id=No
     return request
 
 
-def verify_rotation_controller(pki, bridge, routing, state, network, *, boot_id=None, now=None):
+def verify_rotation_controller(pki, bridge, routing, state, network, *, boot_id=None, now=None,
+                               after_switch=False):
     """Validate fresh controller evidence; this is not HA adoption proof."""
     boot = _rotation_boot_id() if boot_id is None else boot_id
     current = time.monotonic_ns() if now is None else now
     stage.require(type(current) is int and 0 <= current <= 2**63 - 1, 'invalid monotonic clock')
+    stage.require(type(after_switch) is bool, 'invalid rotation phase')
     expected = _rotation_challenge_expected(pki, bridge, routing, state, network, boot,
-                                            validate_only=True)
+                                            validate_only=True, after_switch=after_switch)
     request = stage.strict_json(file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096))
     request_keys = set(expected) | {'nonce', 'created_monotonic_ns', 'expires_monotonic_ns'}
     stage.require(type(request) is dict and set(request) == request_keys and
@@ -945,3 +955,4 @@ def main(argv=None):
 
 if __name__ == '__main__':
     sys.exit(main())
+

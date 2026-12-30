@@ -848,6 +848,9 @@ class ComposePkiTests(unittest.TestCase):
             request = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot, now=now)
             self.assertEqual(request, pki.issue_rotation_challenge(
                 *self.paths, self.network, boot_id=boot, now=now + 1))
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
+                                             now=now + 1, after_switch=True)
             with self.assertRaises(FileNotFoundError):
                 pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot, now=now + 1)
         ca_bundle = (self.routing / 'ca.pem').read_bytes()
@@ -933,6 +936,23 @@ class ComposePkiTests(unittest.TestCase):
                     boot_id=boot, now=now + 9_000_000_001)
                 self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(),
                                  (self.pki / 'rotation-candidate/cert.pem').read_bytes())
+                post = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
+                                                     now=now + 10_000_000_000,
+                                                     after_switch=True)
+                self.assertNotEqual(post['nonce'], third['nonce'])
+                self.assertEqual(post['active_ca_sha256'], candidate_ca)
+                with self.assertRaises(ValueError):
+                    pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
+                                                   now=now + 10_000_000_001,
+                                                   after_switch=True)
+            reporter.clock = lambda: now + 11_000_000_000
+            status['tls']['active_ca_sha256'] = candidate_ca
+            replacement_der = stage.openssl('x509', '-in', self.bridge / 'tls/cert.pem', '-outform', 'DER')
+            reporter.observe(status, context, replacement_der)
+            with pki.locked(self.pki):
+                self.assertEqual(pki.verify_rotation_controller(
+                    *self.paths, self.network, boot_id=boot, now=now + 11_000_000_001,
+                    after_switch=True)['nonce'], post['nonce'])
                 pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
 
     def test_controller_challenge_preflight_does_not_stage_on_missing_owner(self):
@@ -1003,3 +1023,4 @@ class ComposePkiTests(unittest.TestCase):
                     self.assertEqual(request, published)
                 self.assertEqual(json.loads(existing.read_text()), request)
                 self.assertFalse((paths[3] / ('.' + pki.ROTATION_CHALLENGE + '.pending')).exists())
+
