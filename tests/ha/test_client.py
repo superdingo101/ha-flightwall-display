@@ -447,6 +447,20 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         await hass.async_block_till_done()
         assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] == next_fingerprint
         assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] == tls["leaf_sha256"]
+        original_status = entry.runtime_data.client.status
+        status_reads = []
+
+        async def restarted_during_probe(display_id):
+            result = await original_status(display_id)
+            status_reads.append(True)
+            return {**result, "epoch": str(uuid4())} if len(status_reads) == 2 else result
+
+        with patch.object(entry.runtime_data.client, "status", side_effect=restarted_during_probe):
+            await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert len(status_reads) == 2
+        assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] is None
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] is None
         active_context[0] = context
         tls["active_ca_sha256"] = fingerprint
         tls["leaf_sha256"] = "0" * 64

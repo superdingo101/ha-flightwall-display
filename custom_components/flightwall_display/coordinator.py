@@ -107,8 +107,17 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
                 except ValueError:
                     peer = None
                 if peer == tls["leaf_sha256"]:
-                    verified_leaf = peer
-                    verified_active_ca = tls["active_ca_sha256"]
+                    try:
+                        fresh = await self.client.status(self.display_id)
+                    except BridgeError:
+                        fresh = None
+                    fresh_tls = (fresh or {}).get("tls") or {}
+                    if (fresh and fresh.get("epoch") == status.get("epoch") and
+                            fresh_tls.get("reload_ok") is True and
+                            all(fresh_tls.get(key) == tls.get(key) for key in
+                                ("trusted_ca_sha256", "active_ca_sha256", "leaf_sha256"))):
+                        verified_leaf = peer
+                        verified_active_ca = tls["active_ca_sha256"]
             return {**status, "ha_verified_bridge_leaf_sha256": verified_leaf,
                     "ha_verified_active_ca_sha256": verified_active_ca}
         except BridgeAuthError as err:
