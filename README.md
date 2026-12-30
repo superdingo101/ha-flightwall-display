@@ -33,7 +33,7 @@ The companion runs on the gateway using prebuilt Docker images. When a message i
 
 In Home Assistant, open **Developer Tools → Actions** and choose **FlightWall Display: Show local message**. Select your display, enter one or two lines, and choose how long the message should remain active. Use **Clear local message** to remove it early.
 
-You can also call these actions from your own automations and scripts—for example, when a door opens or a calendar event is about to begin.
+You can also call these actions from your own automations and scripts—for example, when a door opens or a calendar event is about to begin. See [using Home Assistant states in messages](docs/ha-templates.md) for a complete automation example.
 
 ## Good to know
 

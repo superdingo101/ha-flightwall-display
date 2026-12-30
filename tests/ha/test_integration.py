@@ -267,6 +267,9 @@ async def test_admin_action_and_ha_template(hass, local_bridge, hass_read_only_u
     }]), "Test template", DOMAIN)
     await script.async_run(context=Context())
     assert (await poll(local_bridge[4]))["f"][0]["orig"] == "GARAGE CLOSED"
+    hass.states.async_set("sensor.lab_garage", "open")
+    await script.async_run(context=Context())
+    assert (await poll(local_bridge[4]))["f"][0]["orig"] == "GARAGE OPEN"
 
 @pytest.mark.parametrize(("line1", "line2", "expected1", "expected2"), [
     ("Garage closed", "Dinner at 6pm", "GARAGE CLOSED", "DINNER AT 6PM"),
