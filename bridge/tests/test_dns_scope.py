@@ -1,5 +1,7 @@
 """Deterministic gateway DNS lab tests; no DNS, vendor or live firewall access."""
 import dataclasses
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -91,6 +93,26 @@ class ScopeTests(unittest.TestCase):
             scope = DnsScope(API_HOSTNAME, clock=self.clock, resolve=answer)
             self.assertEqual(scope.current(), ((), 0))
             self.assertEqual(scope.addresses, ())
+
+    def test_failure_categories_are_sanitized_and_fail_open(self):
+        failures = (
+            (subprocess.TimeoutExpired('private-command', 2), 'timeout'),
+            (subprocess.CalledProcessError(2, 'private-command', output='private-output'), 'lookup failed'),
+            (ValueError('private-result'), 'invalid result'),
+            (OSError('private-path'), 'resolver unavailable'),
+        )
+        for error, category in failures:
+            with self.subTest(category=category):
+                def fail(_):
+                    raise error
+                scope = DnsScope(API_HOSTNAME, clock=self.clock, resolve=fail)
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(scope.current(), ((), 0))
+                logged = output.getvalue()
+                self.assertIn('API hostname scope unavailable; normal routing', logged)
+                self.assertIn('API hostname lookup failure category: ' + category, logged)
+                self.assertNotIn('private-', logged)
 
     def test_run_atomic_changes_idle_and_outage(self):
         route = Mock()
