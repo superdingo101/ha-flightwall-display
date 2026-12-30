@@ -3,11 +3,11 @@
     "step": {
       "user": {
         "title": "Connect to a local FlightWall bridge",
-        "description": "Requires a separately installed, enrolled bridge. Use HTTPS for a private IPv4 address, or HTTP on loopback for an isolated lab. No network settings are changed. For a private HTTPS bridge, paste its public CA certificate obtained directly from your bridge administrator, never a private key.",
+        "description": "Requires a separately installed, enrolled bridge. Use HTTPS for a private IPv4 address, or HTTP on loopback for an isolated lab. No network settings are changed. For a private HTTPS bridge, paste one public CA certificate obtained directly from your bridge administrator, or two only during a coordinated CA rotation. Never paste a private key.",
         "data": {
           "endpoint": "Bridge URL",
           "token": "Bridge credential",
-          "ca_certificate": "Optional bridge CA certificate (PEM)"
+          "ca_certificate": "Optional bridge CA certificate(s) (PEM)"
         }
       },
       "reconfigure": {
@@ -15,7 +15,7 @@
         "data": {
           "endpoint": "Bridge URL",
           "token": "Bridge credential",
-          "ca_certificate": "Optional bridge CA certificate (PEM)"
+          "ca_certificate": "Optional bridge CA certificate(s) (PEM)"
         }
       },
       "reauth_confirm": {
@@ -23,7 +23,7 @@
         "data": {
           "endpoint": "Bridge URL",
           "token": "Bridge credential",
-          "ca_certificate": "Optional bridge CA certificate (PEM)"
+          "ca_certificate": "Optional bridge CA certificate(s) (PEM)"
         }
       }
     },
