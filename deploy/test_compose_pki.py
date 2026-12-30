@@ -546,3 +546,29 @@ class ComposePkiTests(unittest.TestCase):
             pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
         self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), active)
         self.assertTrue((self.bridge / '.rotation-leaf/generation/cert.pem').is_file())
+
+    def test_rotation_leaf_rejects_foreign_staged_generation(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        cert = self.bridge / '.rotation-leaf/generation/cert.pem'
+        cert.unlink()
+        stage.write(cert, b'foreign', 0o444)
+        before = self.snapshot()
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual(before, self.snapshot())
+
+    def test_rotation_leaf_refuses_symlinked_pending_directory(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        pending = self.bridge / '.rotation-leaf-pending'
+        pending.symlink_to(self.root, target_is_directory=True)
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+        self.assertTrue(pending.is_symlink())
+        self.assertFalse((self.bridge / '.rotation-leaf').exists())
