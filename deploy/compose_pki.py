@@ -211,7 +211,7 @@ def leaf(bridge, authority, network, *, force=False):
     print('Server leaf generated or renewed; enrollment and CA unchanged.', flush=True)
 
 
-def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False):
+def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False, for_abort=False):
     """Prepare a private candidate without changing any active trust or keys.
 
     The caller holds the certificate lock. This is an internal building block;
@@ -247,14 +247,18 @@ def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False):
                   file_bytes(routing / 'routing.json', 0o600) == json_bytes(routing_config),
                   'service configuration differs')
     active = file_bytes(authority / 'ca.pem', 0o444)
-    file_bytes(authority / 'ca.key', 0o600)
-    verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
+    if for_abort:
+        stage.openssl('verify', '-no_check_time', '-check_ss_sig',
+                      '-CAfile', authority / 'ca.pem', authority / 'ca.pem')
+    else:
+        file_bytes(authority / 'ca.key', 0o600)
+        verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
     copies = [file_bytes(path / 'ca.pem', 0o444) for path in (bridge, routing)]
     check_directory(bridge / 'tls', 0o755)
     file_bytes(bridge / 'tls/cert.pem', 0o444)
     file_bytes(bridge / 'tls/key.pem', 0o600, stage.BRIDGE_UID)
     verify_pair(bridge / 'tls/cert.pem', bridge / 'tls/key.pem',
-                authority / 'ca.pem', network['control'])
+                authority / 'ca.pem', network['control'], check_time=not for_abort)
     metadata = json_bytes({'active_ca_sha256': hashlib.sha256(active).hexdigest(),
                            'display_id': identity['display_id'],
                            'control': network['control']})
@@ -271,19 +275,23 @@ def prepare_rotation(pki, bridge, routing, network, *, resume_overlap=False):
         stage.require(file_bytes(candidate / 'binding.json', 0o600) == metadata,
                       'rotation candidate belongs to another installation')
         file_bytes(candidate / 'ca.pem', 0o444)
-        file_bytes(candidate / 'ca.key', 0o600)
-        file_bytes(candidate / 'cert.pem', 0o444)
-        file_bytes(candidate / 'key.pem', 0o600)
-        verify_pair(candidate / 'ca.pem', candidate / 'ca.key', candidate / 'ca.pem')
-        verify_pair(candidate / 'cert.pem', candidate / 'key.pem', candidate / 'ca.pem',
-                    network['control'])
+        if for_abort:
+            stage.openssl('verify', '-no_check_time', '-check_ss_sig',
+                          '-CAfile', candidate / 'ca.pem', candidate / 'ca.pem')
+        else:
+            file_bytes(candidate / 'ca.key', 0o600)
+            file_bytes(candidate / 'cert.pem', 0o444)
+            file_bytes(candidate / 'key.pem', 0o600)
+            verify_pair(candidate / 'ca.pem', candidate / 'ca.key', candidate / 'ca.pem')
+            verify_pair(candidate / 'cert.pem', candidate / 'key.pem', candidate / 'ca.pem',
+                        network['control'])
         require_distinct_ca(candidate / 'ca.pem')
         new_ca = file_bytes(candidate / 'ca.pem', 0o444)
         accepted = (active, active + new_ca) if resume_overlap else (active,)
         stage.require(all(copy in accepted for copy in copies), 'active CA copies differ')
         remove_pending(pending)
         return active, new_ca
-    stage.require(not resume_overlap and all(copy == active for copy in copies),
+    stage.require(not resume_overlap and not for_abort and all(copy == active for copy in copies),
                   'active CA copies differ')
     remove_pending(pending)
     pending.mkdir(mode=0o700)
@@ -334,6 +342,9 @@ def install_rotation_overlap(pki, bridge, routing, network):
     This does not switch the server leaf or claim that HA adopted new trust.
     """
     marker = pki / 'rotation-candidate' / 'overlap.json'
+    rollback = pki / 'rotation-candidate' / 'rollback.json'
+    stage.require(not (rollback.exists() or rollback.is_symlink()),
+                  'rotation overlap rollback is in progress')
     resume = marker.exists() or marker.is_symlink()
     old, new = prepare_rotation(pki, bridge, routing, network, resume_overlap=resume)
     expected = json_bytes({'old_ca_sha256': hashlib.sha256(old).hexdigest(),
@@ -343,6 +354,37 @@ def install_rotation_overlap(pki, bridge, routing, network):
     for path in (bridge, routing):
         _replace_overlap(path / 'ca.pem', old, old + new)
     return old + new
+
+
+def abort_rotation_overlap(pki, bridge, routing, network):
+    """Restore old-only trust without changing the leaf or deleting the CA.
+
+    The rollback marker is written before either trust copy changes. Both
+    markers are bound to the exact validated old and candidate roots.
+    """
+    candidate = pki / 'rotation-candidate'
+    overlap = candidate / 'overlap.json'
+    rollback = candidate / 'rollback.json'
+    stage.require(overlap.exists() or overlap.is_symlink() or
+                  rollback.exists() or rollback.is_symlink(),
+                  'no rotation overlap to abort')
+    old, new = prepare_rotation(pki, bridge, routing, network,
+                                resume_overlap=True, for_abort=True)
+    expected = json_bytes({'old_ca_sha256': hashlib.sha256(old).hexdigest(),
+                           'new_ca_sha256': hashlib.sha256(new).hexdigest()})
+    if overlap.exists() or overlap.is_symlink():
+        stage.require(file_bytes(overlap, 0o600) == expected, 'invalid overlap journal')
+    atomic_file(rollback, expected, 0o600)
+    for path in (bridge, routing):
+        _replace_overlap(path / 'ca.pem', old + new, old)
+    if overlap.exists() or overlap.is_symlink():
+        stage.require(file_bytes(overlap, 0o600) == expected, 'invalid overlap journal')
+        overlap.unlink()
+        certs.fsync_directory(candidate)
+    stage.require(file_bytes(rollback, 0o600) == expected, 'invalid rollback journal')
+    rollback.unlink()
+    certs.fsync_directory(candidate)
+    return old
 
 
 def reconcile(pki, bridge, routing, state, network, label, *, source=None, force=False):
@@ -356,11 +398,14 @@ def reconcile(pki, bridge, routing, state, network, label, *, source=None, force
         display_id, label, token = stage.enrollment(
             identity['display_id'], identity['label'], identity['token'])
         ca = file_bytes(authority / 'ca.pem', 0o444)
+        marker = pki / 'rotation-candidate' / 'overlap.json'
+        rollback = pki / 'rotation-candidate' / 'rollback.json'
+        if rollback.exists() or rollback.is_symlink():
+            ca = abort_rotation_overlap(pki, bridge, routing, network)
+        elif marker.exists() or marker.is_symlink():
+            ca = install_rotation_overlap(pki, bridge, routing, network)
         file_bytes(authority / 'ca.key', 0o600)
         verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
-        marker = pki / 'rotation-candidate' / 'overlap.json'
-        if marker.exists() or marker.is_symlink():
-            ca = install_rotation_overlap(pki, bridge, routing, network)
         b = dict(display_id=display_id, label=label, device_source=network['device'],
                  device_bind=network['listener'], control_bind=network['control'],
                  device_port=network['device_port'], control_port=network['control_port'],

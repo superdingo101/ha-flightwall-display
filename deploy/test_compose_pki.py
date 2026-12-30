@@ -363,3 +363,111 @@ class ComposePkiTests(unittest.TestCase):
         self.assertTrue(pending.exists())
         self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old_bridge)
         self.assertEqual((self.routing / 'ca.pem').read_bytes(), old_routing)
+
+    def test_abort_overlap_restores_old_trust_without_deleting_candidate(self):
+        self.run_setup()
+        original = self.snapshot()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        after = self.snapshot()
+        for path, value in original.items():
+            self.assertEqual(after[path], value, path)
+        candidate = self.pki / 'rotation-candidate'
+        self.assertTrue((candidate / 'ca.key').is_file())
+        self.assertFalse((candidate / 'overlap.json').exists())
+        self.assertFalse((candidate / 'rollback.json').exists())
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        self.run_setup()
+
+    def test_abort_overlap_does_not_require_candidate_private_material(self):
+        self.run_setup()
+        old = (self.pki / 'installation/ca.pem').read_bytes()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        for name in ('ca.key', 'cert.pem', 'key.pem'):
+            (candidate / name).unlink()
+        with pki.locked(self.pki):
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old)
+        self.assertEqual((self.routing / 'ca.pem').read_bytes(), old)
+        self.assertTrue((candidate / 'ca.pem').is_file())
+        self.run_setup()
+
+    def test_abort_overlap_recovers_after_interrupted_volume_changes(self):
+        for fail_after in (0, 1, 2):
+            with self.subTest(fail_after=fail_after), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+                for path in paths:
+                    path.mkdir()
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                old = (paths[0] / 'installation/ca.pem').read_bytes()
+                with pki.locked(paths[0]):
+                    pki.prepare_rotation(paths[0], paths[1], paths[2], self.network)
+                    pki.install_rotation_overlap(paths[0], paths[1], paths[2], self.network)
+                calls = [0]
+                original = pki._replace_overlap
+
+                def interrupted(*args):
+                    if calls[0] == fail_after:
+                        raise OSError('simulated interruption')
+                    calls[0] += 1
+                    original(*args)
+                    if calls[0] == fail_after and fail_after == 2:
+                        raise OSError('simulated interruption')
+
+                with patch.object(pki, '_replace_overlap', side_effect=interrupted):
+                    with pki.locked(paths[0]), self.assertRaises(OSError):
+                        pki.abort_rotation_overlap(paths[0], paths[1], paths[2], self.network)
+                self.assertTrue((paths[0] / 'rotation-candidate/rollback.json').is_file())
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                self.assertEqual((paths[1] / 'ca.pem').read_bytes(), old)
+                self.assertEqual((paths[2] / 'ca.pem').read_bytes(), old)
+                self.assertFalse((paths[0] / 'rotation-candidate/overlap.json').exists())
+                self.assertFalse((paths[0] / 'rotation-candidate/rollback.json').exists())
+
+    def test_abort_overlap_recovers_after_overlap_marker_removal(self):
+        self.run_setup()
+        old = (self.pki / 'installation/ca.pem').read_bytes()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        candidate = self.pki / 'rotation-candidate'
+        original = certs.fsync_directory
+
+        def interrupted(path):
+            if path == candidate and not (candidate / 'overlap.json').exists() and \
+                    (candidate / 'rollback.json').exists():
+                raise OSError('interrupted after overlap marker removal')
+            return original(path)
+
+        with patch.object(certs, 'fsync_directory', side_effect=interrupted):
+            with pki.locked(self.pki), self.assertRaises(OSError):
+                pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        self.assertFalse((candidate / 'overlap.json').exists())
+        self.assertTrue((candidate / 'rollback.json').is_file())
+        self.run_setup()
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old)
+        self.assertEqual((self.routing / 'ca.pem').read_bytes(), old)
+        self.assertFalse((candidate / 'rollback.json').exists())
+
+    def test_recovery_rolls_back_trust_before_reporting_missing_old_signing_key(self):
+        self.run_setup()
+        old = (self.pki / 'installation/ca.pem').read_bytes()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        with patch.object(pki, '_replace_overlap', side_effect=OSError):
+            with pki.locked(self.pki), self.assertRaises(OSError):
+                pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        (self.pki / 'installation/ca.key').unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.run_setup()
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old)
+        self.assertEqual((self.routing / 'ca.pem').read_bytes(), old)
+        self.assertFalse((self.pki / 'rotation-candidate/rollback.json').exists())
