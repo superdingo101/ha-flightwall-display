@@ -64,12 +64,16 @@ The physical renewal trial did not independently verify the message revision or 
 
 During an overnight run the controller intermittently reported hostname scope unavailable, returning to available after about five seconds. Five and then twelve host lookups passed in short samples; root cause is unresolved. The controller is designed to fail open to normal routing on lookup or control failure.
 
+## v0.1.0 owner observations
+
+The owner reported upgrading from rc.2 to v0.1.0 and subsequently observing a Home Assistant message and normal flights. Installation output and image digests were not captured. The owner also visually verified an HA toggle helper driving ON, OFF, and ON messages, followed by expiry and return to flights. This is evidence from one setup, not verification of all templates or a rollback test.
+
 ## Remaining work
 
 - Investigate the intermittent hostname warnings without assuming a cable or resolver cause.
 - Document and implement a supported CA rotation/trust-update procedure before CA expiry.
-- Verify coordinated upgrade and rollback when a compatible next version exists; do not downgrade rc.2 volumes to the different rc.1 architecture.
+- Verify coordinated rollback when a compatible next version exists; do not downgrade rc.2 volumes to the different rc.1 architecture.
 - Collect longer-term and independent installation evidence; test actual device/gateway reboot only with an owner recovery plan.
 - User backup tooling is outside this project. Document volume contents, security and preservation without claiming a tested restore procedure.
 
-rc.2 is an early-access prerelease. Results above are owner-reported observations of one setup, not proof of general compatibility or stable-release readiness.
+These results are owner-reported observations of one setup, not proof of general compatibility.
