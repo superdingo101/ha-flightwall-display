@@ -102,6 +102,23 @@ def bridge_tls_context(endpoint: str, ca_certificate: str = "") -> ssl.SSLContex
     return context
 
 
+def additive_rotation_context(endpoint: str, current: str, offered: str) -> ssl.SSLContext:
+    """Validate an overlapping replacement without removing existing trust.
+
+    Callers must obtain the offer over the existing authenticated TLS channel.
+    This helper neither installs nor authenticates the offer itself.
+    """
+    existing = bridge_tls_context(endpoint, current)
+    replacement = bridge_tls_context(endpoint, offered)
+    if existing is None or replacement is None:
+        raise ValueError("Explicit local CA trust is required for automatic rotation")
+    before = set(existing.get_ca_certs(binary_form=True))
+    after = set(replacement.get_ca_certs(binary_form=True))
+    if len(before) != 1 or len(after) != 2 or not before < after:
+        raise ValueError("Rotation must retain the current CA and add exactly one CA")
+    return replacement
+
+
 def normalize_lines(line1, line2=None) -> tuple[str, str | None]:
     """Validate the original ASCII input, then uppercase for the unchanged bridge API."""
     # Validate before uppercasing so non-ASCII case expansions cannot bypass

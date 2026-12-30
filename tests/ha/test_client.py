@@ -19,7 +19,8 @@ import pytest
 import pytest_socket
 
 from custom_components.flightwall_display.client import (
-    BridgeClient, BridgeError, BridgeIncompatible, BridgeUnavailable, bridge_tls_context, normalize_endpoint,
+    BridgeClient, BridgeError, BridgeIncompatible, BridgeUnavailable, additive_rotation_context,
+    bridge_tls_context, normalize_endpoint,
 )
 from flightwall_bridge.server import Enrollment, make_apps
 
@@ -178,6 +179,24 @@ async def test_tls_verified_and_untrusted_certificate_rejected(tmp_path):
             assert (await client.status(enrollment.display_id))["desired_state"] == "message"
     finally:
         await server.close()
+
+
+def test_automatic_rotation_only_adds_to_explicit_existing_trust(tmp_path):
+    _, _, old_ca = _certificates(tmp_path)
+    new_dir = tmp_path / "new"
+    new_dir.mkdir()
+    _, _, new_ca = _certificates(new_dir)
+    old, new = old_ca.read_text(), new_ca.read_text()
+    endpoint = "https://127.0.0.1:18081"
+    result = additive_rotation_context(endpoint, old, old + new)
+    assert len(result.get_ca_certs(binary_form=True)) == 2
+    for current, offered in (("", old + new), (old, new), (old, old),
+                             (old + new, old + new), (old, old + old),
+                             (old, old + new + new)):
+        with pytest.raises(ValueError):
+            additive_rotation_context(endpoint, current, offered)
+    with pytest.raises(ValueError):
+        additive_rotation_context("http://127.0.0.1:18081", old, old + new)
 
 
 def test_ca_validation(tmp_path):
