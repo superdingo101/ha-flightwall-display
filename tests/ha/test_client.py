@@ -387,9 +387,13 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
     cert, key, ca = _certificates(tmp_path)
     new_dir = tmp_path / 'new-ca'
     new_dir.mkdir()
-    _, _, next_ca = _certificates(new_dir)
+    next_cert, next_key, next_ca = _certificates(new_dir)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
+    replacement_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    replacement_context.load_cert_chain(next_cert, next_key)
+    active_context = [context]
+    context.set_servername_callback(lambda sock, _name, _initial: setattr(sock, "context", active_context[0]))
     enrollment = Enrollment(str(uuid4()), "TLS HA lab", "127.0.0.1", TOKEN)
     state = DisplayState()
     fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca.read_text())).hexdigest()
@@ -433,6 +437,17 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         assert [hashlib.sha256(cert).hexdigest() for cert in
                 probe.call_args.args[0].get_ca_certs(binary_form=True)] == [next_fingerprint]
         assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] is None
+        tls["active_ca_sha256"] = fingerprint
+        # An existing HTTP connection can still use the old certificate; the
+        # evidence must come from a fresh handshake with the replacement CA.
+        active_context[0] = replacement_context
+        tls["active_ca_sha256"] = next_fingerprint
+        tls["leaf_sha256"] = hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_cert.read_text())).hexdigest()
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] == next_fingerprint
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] == tls["leaf_sha256"]
+        active_context[0] = context
         tls["active_ca_sha256"] = fingerprint
         tls["leaf_sha256"] = "0" * 64
         await entry.runtime_data.async_refresh()
