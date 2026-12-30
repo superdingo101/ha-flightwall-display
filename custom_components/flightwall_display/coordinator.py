@@ -12,7 +12,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .client import (
     BridgeClient, BridgeAuthError, BridgeError, additive_rotation_context, bridge_tls_context,
-    single_ca_context,
+    replacement_rotation_context, single_ca_context,
 )
 from .const import CONF_CA_CERTIFICATE, CONF_DISPLAY_ID, CONF_ENDPOINT, CONF_TOKEN, DOMAIN
 
@@ -39,25 +39,47 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         self._entry = entry
         self._rotation_store = rotation_store
         self._current_ca = entry.data.get(CONF_CA_CERTIFICATE, "")
+        # A manually configured two-root bundle is never pruned automatically.
+        self._rotation_base = None
 
     async def _adopt_rotation_offer(self, status):
         """Persist an additive overlap before using it; never change entry credentials."""
         tls = status.get("tls") or {}
         roots = tls.get("trusted_ca_sha256")
+        current = self.trusted_ca_sha256
         if (self._rotation_store is None or self.trusted_ca_sha256 is None
                 or self.hass.state is CoreState.stopping
-                or len(self.trusted_ca_sha256) != 1 or type(roots) is not list
-                or len(roots) != 2 or tls.get("reload_ok") is not True
-                or tls.get("active_ca_sha256") != self.trusted_ca_sha256[0]
-                or self.trusted_ca_sha256[0] not in roots):
+                or len(current) not in (1, 2) or type(roots) is not list
+                or len(roots) != 2 or tls.get("reload_ok") is not True):
+            return
+        retry = len(current) == 2
+        base = self._rotation_base if retry else current[0]
+        if (base is None or base not in current or base not in roots or
+                tls.get("active_ca_sha256") != base or (retry and current == roots)):
             return
         snapshot = dict(self._entry.data)
-        offer = await self.client.rotation_offer(self.display_id, self._current_ca)
+        if retry:
+            # Verify the active leaf against the original CA alone before
+            # replacing a previously saved, but abandoned, candidate.
+            anchor_context = await self.hass.async_add_executor_job(
+                single_ca_context, snapshot[CONF_ENDPOINT], self._current_ca, base
+            )
+            peer = await self.client.verified_peer_leaf_sha256(anchor_context)
+            if not peer or peer != tls.get("leaf_sha256"):
+                raise ValueError("original CA did not authenticate the bridge")
+        offer = await self.client.rotation_offer(
+            self.display_id, self._current_ca, retry_anchor=base if retry else None
+        )
         if offer is None:
             return
-        context = await self.hass.async_add_executor_job(
-            additive_rotation_context, snapshot[CONF_ENDPOINT], self._current_ca, offer
-        )
+        if retry:
+            context = await self.hass.async_add_executor_job(
+                replacement_rotation_context, snapshot[CONF_ENDPOINT], self._current_ca, offer, base
+            )
+        else:
+            context = await self.hass.async_add_executor_job(
+                additive_rotation_context, snapshot[CONF_ENDPOINT], self._current_ca, offer
+            )
         fingerprints = sorted(hashlib.sha256(cert).hexdigest()
                               for cert in context.get_ca_certs(binary_form=True))
         if fingerprints != roots:
@@ -68,12 +90,14 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         fresh_tls = fresh.get("tls") or {}
         if (fresh_tls.get("reload_ok") is not True or
                 fresh_tls.get("trusted_ca_sha256") != roots or
-                fresh_tls.get("active_ca_sha256") != self.trusted_ca_sha256[0] or
+                fresh_tls.get("active_ca_sha256") != base or
+                (retry and (fresh.get("epoch") != status.get("epoch") or
+                            fresh_tls.get("leaf_sha256") != tls.get("leaf_sha256"))) or
                 self._entry.data != snapshot):
             raise ValueError("rotation state changed during adoption")
         record = {
             "endpoint": snapshot[CONF_ENDPOINT], "display_id": self.display_id,
-            "base_ca": self.trusted_ca_sha256[0], "ca_certificate": offer,
+            "base_ca": base, "ca_certificate": offer,
         }
         await self._rotation_store.async_save(record)
         if self.hass.state is CoreState.stopping or await self._rotation_store.async_load() != record:
@@ -83,6 +107,7 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         self.client = client
         self.trusted_ca_sha256 = fingerprints
         self._current_ca = offer
+        self._rotation_base = base
 
     async def _async_update_data(self):
         try:
@@ -158,6 +183,7 @@ async def async_create_coordinator(hass: HomeAssistant, entry: ConfigEntry) -> F
         coordinator = FlightWallCoordinator(hass, entry, context, store)
         if restored:
             coordinator._current_ca = saved["ca_certificate"]
+            coordinator._rotation_base = saved["base_ca"]
         return coordinator
     except ValueError:
         raise ConfigEntryError("Invalid bridge connection configuration") from None

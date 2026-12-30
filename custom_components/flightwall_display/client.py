@@ -119,6 +119,19 @@ def additive_rotation_context(endpoint: str, current: str, offered: str) -> ssl.
     return replacement
 
 
+def replacement_rotation_context(endpoint: str, current: str, offered: str, anchor: str) -> ssl.SSLContext:
+    """Replace an abandoned candidate while retaining the original trusted CA."""
+    existing = bridge_tls_context(endpoint, current)
+    replacement = bridge_tls_context(endpoint, offered)
+    if existing is None or replacement is None or type(anchor) is not str:
+        raise ValueError("Explicit rotation trust is required")
+    before = {hashlib.sha256(cert).hexdigest() for cert in existing.get_ca_certs(binary_form=True)}
+    after = {hashlib.sha256(cert).hexdigest() for cert in replacement.get_ca_certs(binary_form=True)}
+    if len(before) != 2 or len(after) != 2 or anchor not in before & after or before == after:
+        raise ValueError("Rotation retry must retain the original CA and replace one candidate")
+    return replacement
+
+
 def single_ca_context(endpoint: str, bundle: str, fingerprint: str) -> ssl.SSLContext:
     """Build a verified context for exactly one CA already in the bundle."""
     full = bridge_tls_context(endpoint, bundle)
@@ -291,8 +304,8 @@ class BridgeClient:
             raise BridgeIncompatible("This test integration requires exactly one enrolled display")
         return _descriptor(displays[0])
 
-    async def rotation_offer(self, display_id: str, current_ca: str) -> str | None:
-        """Fetch an additive offer through the existing explicitly trusted TLS connection."""
+    async def rotation_offer(self, display_id: str, current_ca: str, *, retry_anchor: str | None = None) -> str | None:
+        """Fetch a bounded overlap through the existing explicitly trusted TLS connection."""
         if not _uuid(display_id):
             raise BridgeIncompatible("Invalid display identity")
         try:
@@ -310,8 +323,12 @@ class BridgeClient:
         if set(result) != {"ca_certificate"} or type(result["ca_certificate"]) is not str:
             raise BridgeIncompatible("Invalid CA rotation offer")
         try:
-            await asyncio.to_thread(additive_rotation_context, self._endpoint, current_ca,
-                                    result["ca_certificate"])
+            if retry_anchor is None:
+                await asyncio.to_thread(additive_rotation_context, self._endpoint, current_ca,
+                                        result["ca_certificate"])
+            else:
+                await asyncio.to_thread(replacement_rotation_context, self._endpoint, current_ca,
+                                        result["ca_certificate"], retry_anchor)
         except ValueError:
             raise BridgeIncompatible("Invalid CA rotation offer") from None
         return result["ca_certificate"]

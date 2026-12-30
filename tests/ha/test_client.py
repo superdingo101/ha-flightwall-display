@@ -21,7 +21,7 @@ import pytest_socket
 
 from custom_components.flightwall_display.client import (
     BridgeClient, BridgeError, BridgeIncompatible, BridgeUnavailable, additive_rotation_context,
-    bridge_tls_context, normalize_endpoint, single_ca_context,
+    bridge_tls_context, normalize_endpoint, replacement_rotation_context, single_ca_context,
 )
 from flightwall_bridge.server import Enrollment, make_apps
 
@@ -187,7 +187,11 @@ def test_automatic_rotation_only_adds_to_explicit_existing_trust(tmp_path):
     new_dir = tmp_path / "new"
     new_dir.mkdir()
     _, _, new_ca = _certificates(new_dir)
+    retry_dir = tmp_path / "retry"
+    retry_dir.mkdir()
+    _, _, retry_ca = _certificates(retry_dir)
     old, new = old_ca.read_text(), new_ca.read_text()
+    retry = retry_ca.read_text()
     endpoint = "https://127.0.0.1:18081"
     result = additive_rotation_context(endpoint, old, old + new)
     assert len(result.get_ca_certs(binary_form=True)) == 2
@@ -196,6 +200,12 @@ def test_automatic_rotation_only_adds_to_explicit_existing_trust(tmp_path):
             single_ca_context(endpoint, old + new, old_hash).get_ca_certs(binary_form=True)] == [old_hash]
     with pytest.raises(ValueError):
         single_ca_context(endpoint, old + new, "0" * 64)
+    next_context = replacement_rotation_context(endpoint, old + new, old + retry, old_hash)
+    assert len(next_context.get_ca_certs(binary_form=True)) == 2
+    for offered, anchor in ((old + new, old_hash), (new + retry, old_hash),
+                            (old + retry, "0" * 64)):
+        with pytest.raises(ValueError):
+            replacement_rotation_context(endpoint, old + new, offered, anchor)
     for current, offered in (("", old + new), (old, new), (old, old),
                              (old + new, old + new), (old, old + old),
                              (old, old + new + new)):
@@ -293,6 +303,24 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
         await hass.async_block_till_done()
         assert entry.state == ConfigEntryState.LOADED
         assert entry.runtime_data.trusted_ca_sha256 == roots
+        # A failed candidate can be replaced without removing the original CA.
+        retry_dir = tmp_path / "retry"
+        retry_dir.mkdir()
+        _, _, retry_ca = _certificates(retry_dir)
+        retry = retry_ca.read_text()
+        retry_roots = sorted(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+                             for pem in (old, retry))
+        offered[0] = old + retry
+        tls["trusted_ca_sha256"] = retry_roots
+        tls["leaf_sha256"] = "0" * 64
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        tls["leaf_sha256"] = leaf
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == retry_roots
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.runtime_data.trusted_ca_sha256 == retry_roots
         # Persisted trust from a different enrollment must not follow this one.
         await entry.runtime_data._rotation_store.async_save({
             "endpoint": "https://127.0.0.2:18081", "display_id": enrollment.display_id,
@@ -430,6 +458,16 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is True
         assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] == leaf_fingerprint
         assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] == fingerprint
+        third_dir = tmp_path / "third-ca"
+        third_dir.mkdir()
+        _, _, third_ca = _certificates(third_dir)
+        third_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(third_ca.read_text())).hexdigest()
+        tls["trusted_ca_sha256"] = sorted([fingerprint, third_fingerprint])
+        with patch.object(entry.runtime_data.client, "rotation_offer") as offer:
+            await entry.runtime_data.async_refresh()
+        offer.assert_not_called()  # An explicitly configured second CA is never replaced.
+        assert entry.runtime_data.trusted_ca_sha256 == sorted([fingerprint, next_fingerprint])
+        tls["trusted_ca_sha256"] = sorted([fingerprint, next_fingerprint])
         tls["active_ca_sha256"] = next_fingerprint
         with patch.object(entry.runtime_data.client, "verified_peer_leaf_sha256", return_value=None) as probe:
             await entry.runtime_data.async_refresh()
