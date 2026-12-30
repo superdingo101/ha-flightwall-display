@@ -45,6 +45,6 @@ You can also call these actions from your own automations and scripts—for exam
 
 ## Help and information
 
-[Installation and operation](docs/compose-install.md) · [Report a problem](https://github.com/superdingo101/ha-flightwall-display/issues) · [Security](SECURITY.md) · [Development roadmap](docs/roadmap.md)
+[Installation and operation](docs/compose-install.md) · [Compatibility](docs/compatibility.md) · [Report a problem](https://github.com/superdingo101/ha-flightwall-display/issues) · [Security](SECURITY.md) · [Development roadmap](docs/roadmap.md)
 
 This project is not affiliated with or endorsed by TheFlightWall or Home Assistant. Licensed under the [MIT License](LICENSE).
