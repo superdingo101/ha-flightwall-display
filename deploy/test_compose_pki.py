@@ -349,3 +349,17 @@ class ComposePkiTests(unittest.TestCase):
                 self.assertEqual((paths[1] / 'ca.pem').read_bytes(), expected)
                 self.assertEqual((paths[2] / 'ca.pem').read_bytes(), expected)
                 self.assertFalse((paths[1] / '.ca.pem.rotation-pending').exists())
+
+    def test_rotation_overlap_rejects_unsafe_pending_file(self):
+        self.run_setup()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+        old_bridge = (self.bridge / 'ca.pem').read_bytes()
+        old_routing = (self.routing / 'ca.pem').read_bytes()
+        pending = self.bridge / '.ca.pem.rotation-pending'
+        stage.write(pending, b'unexpected', 0o644)
+        with pki.locked(self.pki), self.assertRaises(ValueError):
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+        self.assertTrue(pending.exists())
+        self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old_bridge)
+        self.assertEqual((self.routing / 'ca.pem').read_bytes(), old_routing)

@@ -312,7 +312,7 @@ def _replace_overlap(path, previous, replacement):
         info = pending.lstat()
         stage.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
                       (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
-                      not stat.S_IMODE(info.st_mode) & 0o222,
+                      not stat.S_IMODE(info.st_mode) & ~0o444,
                       'unsafe rotation pending file')
         pending.unlink()
         certs.fsync_directory(path.parent)
