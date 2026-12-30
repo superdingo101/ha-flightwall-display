@@ -83,6 +83,7 @@ class DecisionTests(unittest.TestCase):
     def test_decisions(self):
         id = str(uuid4())
         status = dict(id=id, desired_state='message', remaining_seconds=30)
+        self.assertEqual(lease_for({**status, 'remaining_seconds': 0, 'routing_remaining_seconds': 30}, id, 0), 5000)
         self.assertEqual(lease_for(status, id, 0), LEASE_SECONDS * 1000)
         self.assertEqual(lease_for({**status, 'remaining_seconds': 1.5}, id, .5), 1000)
         for changes in (dict(id=str(uuid4())), dict(desired_state='idle'), dict(remaining_seconds=0),
@@ -226,3 +227,4 @@ class StatusClientTests(unittest.TestCase):
         # A subsequent healthy request still works.
         self.setUp()
         self.assertEqual(self.client().read(), 5000)
+

@@ -236,7 +236,7 @@ def lease_for(status, display_id, elapsed):
     if (type(status) is not dict or status.get('id') != display_id
             or status.get('desired_state') != 'message'):
         return 0
-    remaining = status.get('remaining_seconds')
+    remaining = status.get('routing_remaining_seconds', status.get('remaining_seconds'))
     if (type(remaining) not in (float, int) or not 0 < remaining <= 3600
             or not math.isfinite(remaining) or not 0 <= elapsed < HTTP_TIMEOUT):
         return 0

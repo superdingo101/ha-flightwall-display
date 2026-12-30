@@ -5,7 +5,7 @@ from uuid import uuid4
 import msgpack
 
 from flightwall_bridge.state import (
-    ControlError, DisplayState, MAX_OPERATIONS, RETRY_WINDOW,
+    ControlError, DisplayState, DELIVERY_GRACE, MAX_OPERATIONS, RETRY_WINDOW,
 )
 
 
@@ -34,6 +34,7 @@ class StateTests(unittest.TestCase):
         first = self.state.mutate("set", self.body(ttl_seconds=60))
         self.now += 1
         second = self.state.mutate("set", self.body(line1="NEW"))
+        self.state.record_served(second.revision)
         self.assertEqual(first.revision + 1, second.revision)
         self.now += 9.99
         rev, payload = self.state.snapshot()
@@ -53,6 +54,7 @@ class StateTests(unittest.TestCase):
     def test_retry_is_exact_and_does_not_extend_ttl(self):
         body = self.body()
         receipt = self.state.mutate("set", body)
+        self.state.record_served(receipt.revision)
         self.now += 5
         self.assertEqual(self.state.mutate("set", body), receipt)
         self.assertAlmostEqual(self.state.status()["remaining_seconds"], 5)
@@ -118,3 +120,44 @@ class StateTests(unittest.TestCase):
         self.now += 36
         self.assertFalse(self.state.status()["device_online"])
         self.assertEqual(self.state.status()["contact_age_seconds"], 36)
+
+    def test_late_delivery_then_expires(self):
+        receipt = self.state.mutate("set", self.body())
+        self.now += 10
+        status = self.state.status()
+        self.assertEqual(status["desired_state"], "message")
+        self.assertTrue(status["delivery_pending"])
+        self.assertEqual(status["remaining_seconds"], 0)
+        self.assertEqual(status["routing_remaining_seconds"], DELIVERY_GRACE)
+        self.state.record_served(receipt.revision)
+        self.assertEqual(self.state.status()["desired_state"], "idle")
+
+    def test_no_delivery_hard_expires(self):
+        self.state.mutate("set", self.body())
+        self.now += 10 + DELIVERY_GRACE - .01
+        self.assertEqual(self.state.status()["desired_state"], "message")
+        self.now += .01
+        self.assertEqual(self.state.status()["desired_state"], "idle")
+
+    def test_stale_delivery_cannot_acknowledge_replacement(self):
+        old = self.state.mutate("set", self.body())
+        new = self.state.mutate("set", self.body(line1="NEW"))
+        self.state.record_served(old.revision)
+        self.now += 10
+        self.assertEqual(self.state.status()["desired_state"], "message")
+        self.assertTrue(self.state.status()["delivery_pending"])
+        self.state.record_served(new.revision)
+        self.assertEqual(self.state.status()["desired_state"], "idle")
+
+    def test_clear_wins_over_late_delivery(self):
+        old = self.state.mutate("set", self.body())
+        clear = self.body()
+        del clear["line1"], clear["ttl_seconds"]
+        self.state.mutate("clear", clear)
+        self.state.record_served(old.revision)
+        self.assertEqual(self.state.status()["desired_state"], "idle")
+
+    def test_long_message_routing_window_is_capped(self):
+        self.state.mutate("set", self.body(ttl_seconds=3600))
+        self.assertEqual(self.state.status()["routing_remaining_seconds"], 3600)
+

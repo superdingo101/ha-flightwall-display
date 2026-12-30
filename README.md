@@ -38,7 +38,7 @@ You can also call these actions from your own automations and scripts—for exam
 ## Good to know
 
 - Messages temporarily replace flights; they are not overlaid on or interspersed with flight information.
-- The timer starts when the message is accepted. A message can expire before an offline or delayed display fetches it, and a successful action does not confirm the screen rendered it.
+- The timer starts when the message is accepted. If no display poll has received it by expiry, the bridge waits up to two additional minutes for a poll; clear or replacement takes effect immediately. A successful response does not confirm the screen rendered it, and an offline display may miss the message.
 - One display and controller are supported per gateway. Other FlightWall models and firmware versions have not been verified.
 - Keep the bridge credential and private CA key secret. Docker volumes hold the enrollment and certificate data; ordinary `docker compose down` preserves them, while `down -v` deletes them.
 - Server certificates renew automatically. A supported CA rotation procedure is not yet available; see [certificate maintenance](docs/compose-install.md#certificate-maintenance).
