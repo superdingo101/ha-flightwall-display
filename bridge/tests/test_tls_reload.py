@@ -247,6 +247,17 @@ lease.StatusClient(config, attestor=proof).read()
                         async with ctrl.get(base, ssl=new_trust, headers=headers) as response:
                             self.assertEqual(response.status, 200)
                             self.assertTrue((await response.json())['tls']['reload_ok'])
+                        with pki.locked(pki_dir):
+                            post = pki.issue_rotation_challenge(*paths, network, after_switch=True)
+                        process = await asyncio.create_subprocess_exec(
+                            sys.executable, '-c', child_code, str(state_dir), str(bridge),
+                            enrollment.display_id, str(server.port),
+                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                        _, errors = await process.communicate()
+                        self.assertEqual(process.returncode, 0, errors.decode())
+                        with pki.locked(pki_dir):
+                            self.assertEqual(pki.verify_rotation_controller(
+                                *paths, network, after_switch=True)['nonce'], post['nonce'])
                         async with device.post('/v2/flights') as response:
                             self.assertEqual(await response.read(), body)
                         with pki.locked(pki_dir):
