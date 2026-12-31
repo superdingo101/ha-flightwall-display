@@ -942,6 +942,42 @@ def acknowledged_rotation_switch(pki, bridge, routing, state, network, evidence,
     return switch_rotation_leaf(pki, bridge, routing, network)
 
 
+def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=None, now=None):
+    """Advance the pre-switch handoff once; caller holds the certificate lock.
+
+    An unavailable HA or controller is expected and preserves current trust.
+    This primitive is not yet scheduled by the certificate service.
+    """
+    pin = pki / 'installation/ha-identity.pub'
+    if not (pin.exists() or pin.is_symlink()):
+        registration = read_rotation_message(exchange, 'registration')
+        if registration is None:
+            return 'awaiting_registration'
+        pin_ha_identity(pki, network, registration)
+    candidate = pki / 'rotation-candidate'
+    if not (candidate.exists() or candidate.is_symlink()):
+        if certs.valid_for(pki / 'installation/ca.pem', 400 * certs.DAY):
+            return 'idle'
+        prepare_rotation(pki, bridge, routing, network)
+    switching = candidate / 'switch.json'
+    if switching.exists() or switching.is_symlink():
+        return 'awaiting_retirement'
+    install_rotation_overlap(pki, bridge, routing, network)
+    issue_rotation_challenge(pki, bridge, routing, state, network, boot_id=boot_id, now=now)
+    try:
+        challenge = ha_rotation_challenge(pki, bridge, routing, state, network,
+                                          boot_id=boot_id, now=now)
+    except (FileNotFoundError, ValueError):
+        return 'awaiting_controller'
+    publish_ha_challenge(bridge, challenge)
+    evidence = read_rotation_message(exchange, 'acknowledgment')
+    if evidence is None or evidence.get('challenge') != challenge:
+        return 'awaiting_home_assistant'
+    acknowledged_rotation_switch(pki, bridge, routing, state, network, evidence,
+                                 boot_id=boot_id, now=now)
+    return 'switched'
+
+
 def operator_confirmed_rotation_switch(pki, bridge, routing, state, network, *,
                                        ha_confirmed_ca, ha_trust_aligned, boot_id=None, now=None):
     """Internal gate for an operator-observed HA match and fresh controller proof.

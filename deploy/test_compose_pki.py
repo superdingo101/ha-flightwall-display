@@ -1069,12 +1069,19 @@ class ComposePkiTests(unittest.TestCase):
         evidence = {'challenge': challenge, 'public_key': public, 'signature': encoded_signature}
         pin = self.pki / 'installation/ha-identity.pub'
         current = now + 1_000_000_001
+        mailbox = self.root / 'exchange'
+        mailbox.mkdir(mode=0o700)
+        pki.initialize_rotation_exchange(mailbox)
+        exchange = RotationExchange(mailbox, self.bridge / 'rotation-challenge.json', root_uid=pki.ROOT_UID)
         with pki.locked(self.pki):
             self.assertEqual(pki.ha_rotation_challenge(*self.paths, self.network,
                              boot_id=boot, now=current), challenge)
             with self.assertRaises(FileNotFoundError):
                 pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence, boot_id=boot, now=current)
             stage.write(pin, (public + '\n').encode(), 0o600)
+            self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
+                                               boot_id=boot, now=current), 'awaiting_home_assistant')
+            self.assertEqual(exchange.challenge(), challenge)
             verified = pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
                                                        boot_id=boot, now=current)
             self.assertEqual(verified['nonce'], request['nonce'])
@@ -1161,11 +1168,14 @@ class ComposePkiTests(unittest.TestCase):
             used.unlink()
             controller_used.unlink()
             old_leaf = (self.bridge / 'tls/cert.pem').read_bytes()
-            pki.acknowledged_rotation_switch(*self.paths, self.network, evidence,
-                                             boot_id=boot, now=current)
+            exchange.publish('acknowledgment', evidence)
+            self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
+                                               boot_id=boot, now=current), 'switched')
             self.assertNotEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
             self.assertTrue(used.is_file())
             self.assertTrue(controller_used.is_file())
+            self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
+                                               boot_id=boot, now=current), 'awaiting_retirement')
             pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
             self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
             pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
