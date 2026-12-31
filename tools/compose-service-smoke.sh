@@ -42,6 +42,15 @@ assert "--duration" not in s["routing"].get("command", [])
 compose up -d --wait --wait-timeout 90 --no-build --pull never certificates
 # No other service starts; persist credentials and renew only the leaf.
 test "$(compose ps --services --status running)" = certificates
+rotation_ready=no
+for _ in $(seq 1 30); do
+  if compose logs --no-color certificates | grep -q 'Certificate rotation: awaiting registration'; then
+    rotation_ready=yes
+    break
+  fi
+  sleep 1
+done
+test "$rotation_ready" = yes
 snapshot() {
   compose exec -T certificates python -c '
 import hashlib, pathlib

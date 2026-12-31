@@ -1216,6 +1216,38 @@ class ComposePkiTests(unittest.TestCase):
             self.assertFalse((self.pki / 'rotation-candidate').exists())
         self.run_setup()
 
+    def test_background_rotation_starts_when_due_and_waits_for_offline_clients(self):
+        self.run_setup()
+        stage.write(self.state / 'owner-id', b'a' * 32, 0o600)
+        pin = base64.urlsafe_b64encode(b'x' * 32).rstrip(b'=') + b'\n'
+        stage.write(self.pki / 'installation/ha-identity.pub', pin, 0o600)
+        mailbox = self.root / 'exchange'
+        mailbox.mkdir(mode=0o700)
+        pki.initialize_rotation_exchange(mailbox)
+        old_leaf = (self.bridge / 'tls/cert.pem').read_bytes()
+        old_ca = (self.pki / 'installation/ca.pem').read_bytes()
+        boot, now = str(uuid4()), 1_000_000_000
+        with pki.locked(self.pki):
+            self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
+                                               boot_id=boot, now=now), 'idle')
+            self.assertFalse((self.pki / 'rotation-candidate').exists())
+            original = certs.valid_for
+
+            def nearing_expiry(path, seconds):
+                if path == self.pki / 'installation/ca.pem' and seconds == 400 * certs.DAY:
+                    return False
+                return original(path, seconds)
+
+            with patch.object(certs, 'valid_for', side_effect=nearing_expiry):
+                self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
+                                                   boot_id=boot, now=now + 1), 'awaiting_controller')
+                self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
+                                                   boot_id=boot, now=now + 2), 'awaiting_controller')
+            self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
+            self.assertTrue((self.bridge / 'ca.pem').read_bytes().startswith(old_ca))
+            self.assertFalse((self.pki / 'rotation-candidate/switch.json').exists())
+            self.assertFalse((self.pki / 'retirement.json').exists())
+
     def test_background_tick_recovers_switch_and_rollback_without_restart(self):
         for transition in ('switch', 'rollback'):
             with self.subTest(transition=transition), tempfile.TemporaryDirectory() as tmp:
