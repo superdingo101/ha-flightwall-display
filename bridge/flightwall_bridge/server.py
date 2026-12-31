@@ -25,6 +25,7 @@ STATE = web.AppKey("state", DisplayState)
 ACTIVE = web.AppKey("active", list)
 TLS_STATUS = web.AppKey("tls_status", object)
 TLS_ROTATION_BUNDLE = web.AppKey("tls_rotation_bundle", object)
+ROTATION_EXCHANGE = web.AppKey("rotation_exchange", object)
 
 
 @dataclass(frozen=True)
@@ -184,6 +185,23 @@ async def _rotation_bundle(request: web.Request) -> web.Response:
     return web.json_response({"ca_certificate": bundle})
 
 
+async def _rotation_exchange(request: web.Request) -> web.Response:
+    transport = request.transport
+    exchange = request.app.get(ROTATION_EXCHANGE)
+    if (transport is None or transport.get_extra_info("ssl_object") is None or exchange is None):
+        raise ControlError("not_available", 404)
+    if request.method == "GET":
+        challenge = await asyncio.to_thread(exchange.challenge)
+        if challenge is None:
+            raise ControlError("not_available", 404)
+        return web.json_response(challenge)
+    name = request.match_info["message_type"]
+    if name not in ("registration", "acknowledgment"):
+        raise ControlError("unknown_operation", 404)
+    await asyncio.to_thread(exchange.publish, name, await _json(request))
+    return web.json_response({"accepted": True})
+
+
 async def _poll(request: web.Request) -> web.StreamResponse:
     enrollment = request.app[SETTINGS]
     peer = request.transport.get_extra_info("peername") if request.transport else None
@@ -223,7 +241,7 @@ async def _discard_expired(app: web.Application):
 
 
 def make_apps(enrollment: Enrollment, state: DisplayState | None = None, *, tls_status=None,
-              tls_rotation_bundle=None):
+              tls_rotation_bundle=None, rotation_exchange=None):
     """Create distinct apps with shared bounded state; never create a route."""
     state = state if state is not None else DisplayState()
     control = web.Application(middlewares=[_bounded, _authorize], client_max_size=CONTROL_LIMIT)
@@ -236,12 +254,16 @@ def make_apps(enrollment: Enrollment, state: DisplayState | None = None, *, tls_
         control[TLS_STATUS] = tls_status
     if tls_rotation_bundle is not None:
         control[TLS_ROTATION_BUNDLE] = tls_rotation_bundle
+    if rotation_exchange is not None:
+        control[ROTATION_EXCHANGE] = rotation_exchange
     control.cleanup_ctx.append(_discard_expired)
     control.router.add_get("/v1/health", _health, allow_head=False)
     control.router.add_get("/v1/displays", _displays, allow_head=False)
     base = "/v1/displays/{display_id}"
     control.router.add_get(base, _status, allow_head=False)
     control.router.add_get(base + "/rotation/ca", _rotation_bundle, allow_head=False)
+    control.router.add_get(base + "/rotation/challenge", _rotation_exchange, allow_head=False)
+    control.router.add_put(base + "/rotation/{message_type}", _rotation_exchange)
     control.router.add_put(base + "/message", _mutate)
     control.router.add_delete(base + "/message", _mutate)
     data.router.add_post("/v2/flights", _poll)

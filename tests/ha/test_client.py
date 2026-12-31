@@ -5,6 +5,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import hashlib
 from ipaddress import IPv4Address
+import os
 import ssl
 from uuid import uuid4
 from unittest.mock import patch
@@ -24,6 +25,7 @@ from custom_components.flightwall_display.client import (
     bridge_tls_context, normalize_endpoint, replacement_rotation_context, single_ca_context,
 )
 from flightwall_bridge.server import Enrollment, make_apps
+from flightwall_bridge.rotation_exchange import RotationExchange
 
 TOKEN = "x" * 43
 
@@ -243,6 +245,36 @@ async def test_rotation_offer_uses_existing_verified_connection(tmp_path):
                 await client.rotation_offer(enrollment.display_id, new)
             with pytest.raises(BridgeIncompatible):
                 await client.rotation_offer("../health", old)
+    finally:
+        await server.close()
+
+
+async def test_rotation_exchange_uses_authenticated_verified_tls(tmp_path):
+    cert, key, ca = _certificates(tmp_path)
+    mailbox = tmp_path / "mailbox"
+    mailbox.mkdir(mode=0o700)
+    challenge = tmp_path / "challenge"
+    challenge.write_text('{"nonce":"example"}')
+    challenge.chmod(0o444)
+    exchange = RotationExchange(mailbox, challenge, root_uid=os.getuid())
+    enrollment = Enrollment(str(uuid4()), "TLS exchange", "127.0.0.1", TOKEN)
+    control, _ = make_apps(enrollment, rotation_exchange=exchange)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server = TestServer(control)
+    await server.start_server(ssl=context)
+    try:
+        endpoint = str(server.make_url("/"))
+        async with aiohttp.ClientSession() as session:
+            client = BridgeClient(session, endpoint, TOKEN, bridge_tls_context(endpoint, ca.read_text()))
+            assert await client.rotation_challenge(enrollment.display_id) == {"nonce": "example"}
+            assert await client.rotation_submit(enrollment.display_id, "registration", {"identity": "value"})
+            assert (mailbox / "registration.json").read_text() == '{"identity":"value"}'
+            with pytest.raises(BridgeIncompatible):
+                await client.rotation_submit(enrollment.display_id, "other", {})
+            insecure = BridgeClient(session, "http://127.0.0.1:18081", TOKEN)
+            with pytest.raises(BridgeIncompatible):
+                await insecure.rotation_challenge(enrollment.display_id)
     finally:
         await server.close()
 

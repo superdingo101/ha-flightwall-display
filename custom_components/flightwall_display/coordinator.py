@@ -15,7 +15,7 @@ from .client import (
     replacement_rotation_context, single_ca_context,
 )
 from .const import CONF_CA_CERTIFICATE, CONF_DISPLAY_ID, CONF_ENDPOINT, CONF_TOKEN, DOMAIN
-from .rotation_identity import _stored_record_matches
+from .rotation_identity import RotationIdentity, _stored_record_matches
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,6 +42,60 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         self._current_ca = entry.data.get(CONF_CA_CERTIFICATE, "")
         # A manually configured two-root bundle is never pruned automatically.
         self._rotation_base = None
+        self._rotation_identity = RotationIdentity(hass, entry.entry_id, self.display_id)
+        self._rotation_registered = False
+
+    async def _register_rotation_identity(self, status):
+        """Register in the background using the already trusted connection."""
+        tls = status.get("tls") or {}
+        roots = tls.get("trusted_ca_sha256")
+        if (self._rotation_registered or self.trusted_ca_sha256 is None or
+                len(self.trusted_ca_sha256) != 1 or roots != self.trusted_ca_sha256 or
+                tls.get("reload_ok") is not True or tls.get("active_ca_sha256") != roots[0] or
+                not tls.get("leaf_sha256")):
+            return
+        snapshot = dict(self._entry.data)
+        peer = await self.client.verified_peer_leaf_sha256()
+        if peer != tls["leaf_sha256"]:
+            return
+        fresh = await self.client.status(self.display_id)
+        fresh_tls = fresh.get("tls") or {}
+        if (fresh.get("epoch") != status.get("epoch") or
+                any(fresh_tls.get(key) != tls.get(key) for key in
+                    ("reload_ok", "trusted_ca_sha256", "active_ca_sha256", "leaf_sha256")) or
+                self._entry.data != snapshot):
+            return
+        registration = await self._rotation_identity.async_registration(roots[0])
+        fresh = await self.client.status(self.display_id)
+        fresh_tls = fresh.get("tls") or {}
+        if (fresh.get("epoch") != status.get("epoch") or
+                any(fresh_tls.get(key) != tls.get(key) for key in
+                    ("reload_ok", "trusted_ca_sha256", "active_ca_sha256", "leaf_sha256")) or
+                self._entry.data != snapshot):
+            return
+        self._rotation_registered = await self.client.rotation_submit(
+            self.display_id, "registration", registration)
+
+    async def _acknowledge_rotation(self, status, verified_leaf, verified_ca):
+        if not verified_leaf or not verified_ca:
+            return
+        challenge = await self.client.rotation_challenge(self.display_id)
+        if challenge is None:
+            return
+        tls = status.get("tls") or {}
+        snapshot = dict(self._entry.data)
+        observation = {"display_id": self.display_id, "bridge_epoch": status.get("epoch"),
+                       "roots": self.trusted_ca_sha256, "active_ca_sha256": verified_ca,
+                       "leaf_sha256": verified_leaf}
+
+        def current():
+            if (self._entry.data != snapshot or self.trusted_ca_sha256 != tls.get("trusted_ca_sha256") or
+                    self.hass.state is CoreState.stopping):
+                return None
+            return observation
+
+        evidence = await self._rotation_identity.async_sign(challenge, current)
+        await self.client.rotation_submit(self.display_id, "acknowledgment", {"challenge": challenge, **evidence})
 
     async def _adopt_rotation_offer(self, status):
         """Persist an additive overlap before using it; never change entry credentials."""
@@ -117,6 +171,7 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
             tls = status.get("tls") or {}
             roots = tls.get("trusted_ca_sha256")
             try:
+                await self._register_rotation_identity(status)
                 await self._adopt_rotation_offer(status)
             except (BridgeError, HomeAssistantError, OSError, ValueError):
                 _LOGGER.warning("FlightWall CA overlap could not be adopted; retaining current trust")
@@ -145,6 +200,10 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
                                 ("trusted_ca_sha256", "active_ca_sha256", "leaf_sha256"))):
                         verified_leaf = peer
                         verified_active_ca = tls["active_ca_sha256"]
+            try:
+                await self._acknowledge_rotation(status, verified_leaf, verified_active_ca)
+            except (BridgeError, HomeAssistantError, OSError, ValueError):
+                _LOGGER.warning("FlightWall CA rotation acknowledgment deferred")
             return {**status, "ha_verified_bridge_leaf_sha256": verified_leaf,
                     "ha_verified_active_ca_sha256": verified_active_ca}
         except BridgeAuthError as err:

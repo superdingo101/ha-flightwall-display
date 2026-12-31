@@ -304,6 +304,26 @@ class BridgeClient:
             raise BridgeIncompatible("This test integration requires exactly one enrolled display")
         return _descriptor(displays[0])
 
+    async def rotation_challenge(self, display_id: str) -> dict | None:
+        """Read an optional challenge only through the enrolled TLS channel."""
+        if not _uuid(display_id) or self._tls_context is None:
+            raise BridgeIncompatible("Explicit verified trust is required for CA rotation")
+        return await self._request("GET", f"/v1/displays/{display_id}/rotation/challenge",
+                                   optional_not_found=True)
+
+    async def rotation_submit(self, display_id: str, kind: str, payload: dict) -> bool:
+        """Send a bounded registration or signed acknowledgment over verified TLS."""
+        if (not _uuid(display_id) or self._tls_context is None or
+                kind not in ("registration", "acknowledgment") or type(payload) is not dict):
+            raise BridgeIncompatible("Invalid CA rotation message")
+        result = await self._request("PUT", f"/v1/displays/{display_id}/rotation/{kind}",
+                                     payload, optional_not_found=True)
+        if result is None:
+            return False
+        if result != {"accepted": True}:
+            raise BridgeIncompatible("Invalid CA rotation response")
+        return True
+
     async def rotation_offer(self, display_id: str, current_ca: str, *, retry_anchor: str | None = None) -> str | None:
         """Fetch a bounded overlap through the existing explicitly trusted TLS connection."""
         if not _uuid(display_id):
