@@ -283,13 +283,16 @@ async def test_admin_action_and_ha_template(hass, local_bridge, hass_read_only_u
     hass.states.async_set("sensor.lab_garage", "closed")
     script = Script(hass, SCRIPT_SCHEMA([{
         "action": "flightwall_display.show_message",
-        "data": {"device_id": device.id, "line1": "{{ 'Garage ' + states('sensor.lab_garage') }}", "duration": 60},
+        "data": {"device_id": device.id, "line1": "{{ 'Garage ' + states('sensor.lab_garage') }}",
+                 "headline": "{{ 'Status ' + states('sensor.lab_garage') }}", "duration": 60},
     }]), "Test template", DOMAIN)
     await script.async_run(context=Context())
-    assert (await poll(local_bridge[4]))["f"][0]["orig"] == "GARAGE CLOSED"
+    record = (await poll(local_bridge[4]))["f"][0]
+    assert (record["orig"], record["al_name"]) == ("GARAGE CLOSED", "STATUS CLOSED")
     hass.states.async_set("sensor.lab_garage", "open")
     await script.async_run(context=Context())
-    assert (await poll(local_bridge[4]))["f"][0]["orig"] == "GARAGE OPEN"
+    record = (await poll(local_bridge[4]))["f"][0]
+    assert (record["orig"], record["al_name"]) == ("GARAGE OPEN", "STATUS OPEN")
 
 @pytest.mark.parametrize(("line1", "line2", "expected1", "expected2"), [
     ("Garage closed", "Dinner at 6pm", "GARAGE CLOSED", "DINNER AT 6PM"),
