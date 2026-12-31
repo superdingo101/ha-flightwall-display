@@ -118,6 +118,8 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
             await hass.async_block_till_done()
             entry = result['result']
             await entry.runtime_data.async_refresh()
+            await entry.runtime_data.client.show(enrollment.display_id, 'ROTATION TEST', '', 300)
+            before = state.status()
             assert (mailbox / 'registration.json').is_file()
             assert await hass.async_add_executor_job(tick) == 'idle'
             assert (pki_dir / 'installation/ha-identity.pub').is_file()
@@ -170,6 +172,11 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
             assert await hass.config_entries.async_reload(entry.entry_id)
             await hass.async_block_till_done()
             assert entry.runtime_data.trusted_ca_sha256 == [new_hash]
+            after = state.status()
+            assert after['epoch'] == before['epoch']
+            assert after['revision'] == before['revision']
+            assert after['desired_state'] == 'message'
+            assert 0 < after['remaining_seconds'] <= before['remaining_seconds']
             assert not (pki_dir / 'rotation-candidate').exists()
         finally:
             await server.close()
