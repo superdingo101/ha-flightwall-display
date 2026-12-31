@@ -53,6 +53,10 @@ async def test_identity_is_saved_once_and_signs_exact_observation(hass):
     with patch.object(hass, "state", CoreState.stopping):
         with pytest.raises(ValueError, match="stopping"):
             await identity.async_sign(challenge, lambda: observed)
+    saved = await identity._store.async_load()
+    await identity._store.async_save({**saved, "private_key": "invalid"})
+    with pytest.raises(ValueError, match="no longer safely stored"):
+        await identity.async_sign(challenge, lambda: observed)
 
 
 async def test_identity_refuses_silent_write_failure_or_replacement(hass):

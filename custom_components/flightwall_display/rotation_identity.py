@@ -136,6 +136,13 @@ class RotationIdentity:
             raise ValueError("A current HA observation is required")
         evidence_bytes(challenge, current_observation(), self._display_id)
         key = await self._load_key()
+        raw = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                serialization.NoEncryption())
+        expected = {"display_id": self._display_id, "private_key": _b64(raw)}
+        if self._hass.state is CoreState.stopping or await self._store.async_load() != expected:
+            raise ValueError("HA rotation identity is no longer safely stored")
+        if self._hass.state is CoreState.stopping:
+            raise ValueError("HA is stopping")
         payload = evidence_bytes(challenge, current_observation(), self._display_id)
         public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         return {"public_key": _b64(public), "signature": _b64(key.sign(payload))}
