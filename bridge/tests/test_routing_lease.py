@@ -1,9 +1,10 @@
 """Mock the privileged backend; only the separate CI namespace test runs nft."""
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from routing.lease import Settings, lease_for, NftLease, run, LEASE_SECONDS
@@ -130,6 +131,10 @@ class StatusClientTests(unittest.TestCase):
         import http.server
         import threading
         import time
+        import flightwall_trust
+        cls.trust_uid = patch.object(flightwall_trust, 'ROOT_UID', os.getuid())
+        cls.trust_uid.start()
+        cls.addClassCleanup(cls.trust_uid.stop)
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.cert = str(Path(cls.tmp.name) / 'cert.pem')
@@ -137,6 +142,7 @@ class StatusClientTests(unittest.TestCase):
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
                         '-keyout', key, '-out', cls.cert, '-days', '1', '-subj', '/CN=Routing Test',
                         '-addext', 'subjectAltName=IP:127.0.0.1'], check=True, capture_output=True)
+        os.chmod(cls.cert, 0o444)
         cls.display_id = str(uuid4())
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -198,10 +204,59 @@ class StatusClientTests(unittest.TestCase):
         self.assertEqual(self.client(token='b' * 43).read(), 0)
         self.assertEqual(self.client(display_id=str(uuid4())).read(), 0)
 
+    def test_optional_attestation_receives_verified_peer_and_does_not_change_lease(self):
+        import ssl
+        client = self.client()
+        proof = Mock()
+        client.attestor = proof
+        self.assertEqual(client.read(), 5000)
+        status, context, peer = proof.observe.call_args.args
+        self.assertEqual(status['id'], self.display_id)
+        self.assertIs(context, client.ssl_context)
+        self.assertEqual(peer, ssl.PEM_cert_to_DER_cert(Path(self.cert).read_text()))
+        proof.observe.side_effect = ValueError('malformed local challenge')
+        self.assertEqual(client.read(), 5000)
+
     def test_tls_hostname_mismatch(self):
         import ssl
         with self.assertRaises(ssl.SSLCertVerificationError):
             self.client(control='localhost').read()
+
+    def test_trust_reload_and_invalid_replacement_fail_closed(self):
+        import ssl
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = root / 'ca.pem'
+            pending = root / 'next.pem'
+            old = Path(self.cert).read_bytes()
+            other = root / 'other.pem'
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                            '-keyout', str(root / 'other.key'), '-out', str(other),
+                            '-days', '1', '-subj', '/CN=Other Routing Test'],
+                           check=True, capture_output=True)
+            new = other.read_bytes()
+
+            def publish(data):
+                pending.write_bytes(data)
+                pending.chmod(0o444)
+                os.replace(pending, ca)
+
+            publish(old)
+            client = self.client(ca_file=str(ca))
+            self.assertEqual(client.read(), 5000)
+            original = client.ssl_context
+            publish(old + new)
+            self.assertEqual(client.read(), 5000)
+            self.assertIsNot(original, client.ssl_context)
+            publish(old + old)
+            with self.assertRaises(ValueError):
+                client.read()
+            publish(new)
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                client.read()
+            publish(old)
+            self.assertEqual(client.read(), 5000)
 
     def test_redirect_not_followed_and_invalid_body_bounded(self):
         self.server.answer = (302, b'{}')
@@ -227,4 +282,3 @@ class StatusClientTests(unittest.TestCase):
         # A subsequent healthy request still works.
         self.setUp()
         self.assertEqual(self.client().read(), 5000)
-

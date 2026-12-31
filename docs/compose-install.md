@@ -2,6 +2,8 @@
 
 These instructions apply to **v0.1.0**. The companion has been tested with a FlightWall Mini on one owner-managed gateway; other setups and firmware may behave differently. The older rc.1 tag does not contain the certificate service; do not use it with these instructions. No host Python installer, systemd units, Docker socket mounts, runtime pip installs or local image builds are required.
 
+For releases that include background CA rotation, see [Automatic local CA rotation](automatic-ca-rotation.md). The v0.1.0 maintenance instructions below remain applicable to v0.1.0.
+
 ## Requirements
 
 - Rootful Docker Engine and Docker Compose on a Linux IPv4 gateway with nftables support, not necessarily the Home Assistant machine. Initial supported platforms are arm64 and amd64.
@@ -85,3 +87,4 @@ The owner tested fresh and imported Compose installations on an arm64 gateway wi
 Outstanding work includes investigating intermittent hostname-scope warnings, a supported CA rotation procedure, version-compatible rollback, longer operation and independent external testing. Physical renewal tests did not independently measure the active revision or deadline. User-managed backup is outside the project's operation; safeguard your volumes and credentials.
 
 For the detailed release plan see [development status](development-status.md) and the [roadmap](roadmap.md).
+

@@ -152,9 +152,11 @@ class LifecycleTests(unittest.TestCase):
                     st_mode=stat.S_IFREG | 0o444, st_uid=0, st_size=100)), \
                 patch.object(service.signal, 'signal'), patch.object(lease, 'verify_ingress'), \
                 patch.object(lease, 'gateway_guard', side_effect=nullcontext), \
+                patch.object(lease, 'StatusClient') as client, \
                 patch.object(lease, 'run') as run:
             self.assertEqual(service.main(args), 0)
             self.assertIsNone(run.call_args.args[1])
+            self.assertIs(run.call_args.kwargs['client'], client.return_value)
             self.assertEqual(service.main(args + ['--duration', '600']), 0)
             self.assertEqual(run.call_args.args[1], 600)
             with self.assertRaises(SystemExit):

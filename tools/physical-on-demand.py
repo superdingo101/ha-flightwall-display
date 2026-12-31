@@ -1719,6 +1719,7 @@ def main():
     os.chmod(root / "bridge", 0o755)
     owner_write(root / "token", token)
     owner_write(root / "ca.pem", ca.read_text())
+    os.chmod(root / "ca.pem", 0o444)
     owner_write(root / "route.json", json.dumps({
         "interface": INTERFACE, "device": DEVICE, "listener": LISTENER,
         "device_port": c["device_port"],
@@ -1744,6 +1745,7 @@ def main():
             "--security-opt", "no-new-privileges", "--read-only", "--restart=no",
             "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=16m",
             "--mount", f"type=bind,source={root / 'bridge' / 'flightwall_bridge'},target=/app/flightwall_bridge,readonly",
+            "--mount", f"type=bind,source={root / 'bridge' / 'flightwall_trust.py'},target=/app/flightwall_trust.py,readonly",
             "--mount", f"type=bind,source={MOUNT},target=/lab,readonly",
             "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONPATH=/app",
             "--entrypoint", "python", image, "-m", "flightwall_bridge",
@@ -1882,3 +1884,4 @@ if __name__ == "__main__":
     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
         say("Test stopped: local command or file operation failed; check cleanup status.")
         sys.exit(1)
+

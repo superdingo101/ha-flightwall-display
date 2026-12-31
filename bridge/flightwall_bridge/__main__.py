@@ -16,6 +16,7 @@ import sys
 from aiohttp import web
 
 from .server import Enrollment, make_apps
+from .rotation_exchange import RotationExchange
 from .tls import ReloadableTLS
 
 LOCAL_NETWORKS = tuple(
@@ -106,7 +107,16 @@ def load_config(path: Path, *, service=False):
 
 async def run(settings, duration):
     enrollment, control_host, control_port, device_host, device_port, tls = settings
-    control, data = make_apps(enrollment, tls_status=tls.status if isinstance(tls, ReloadableTLS) else None)
+    exchange = None
+    if os.environ.get("FLIGHTWALL_ROTATION_EXCHANGE") == "1":
+        if not isinstance(tls, ReloadableTLS) or duration is not None:
+            raise ValueError("rotation exchange requires persistent verified TLS")
+        exchange = RotationExchange(Path("/exchange"), Path("/config/rotation-challenge.json"))
+    control, data = make_apps(
+        enrollment, tls_status=tls.status if isinstance(tls, ReloadableTLS) else None,
+        tls_rotation_bundle=tls.rotation_bundle if isinstance(tls, ReloadableTLS) else None,
+        rotation_exchange=exchange,
+    )
     runners = [
         web.AppRunner(
             app, access_log=None, keepalive_timeout=15, auto_decompress=False,
@@ -155,3 +165,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+

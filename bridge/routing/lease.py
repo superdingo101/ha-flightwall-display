@@ -20,12 +20,13 @@ import re
 import secrets
 import signal
 import socket
-import ssl
 import stat
 import subprocess
 import sys
 import time
 from uuid import UUID
+
+import flightwall_trust
 
 POLL_SECONDS = 1
 HTTP_TIMEOUT = 2
@@ -244,10 +245,19 @@ def lease_for(status, display_id, elapsed):
 
 
 class StatusClient:
-    def __init__(self, config):
+    def __init__(self, config, *, attestor=None):
         self.config = config
-        self.ssl_context = ssl.create_default_context(cafile=config.ca_file)
-        self.ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        self.attestor = attestor
+        self.ssl_context = None
+        self._ca_data = None
+        self._refresh_trust()
+
+    def _refresh_trust(self):
+        data = flightwall_trust.read_bundle(Path(self.config.ca_file))
+        if data != self._ca_data:
+            # Assign only after the entire replacement bundle validates.
+            context = flightwall_trust.combined_context(data)
+            self.ssl_context, self._ca_data = context, data
 
     def read(self):
         # This standalone Linux controller runs on the main thread and owns
@@ -263,6 +273,7 @@ class StatusClient:
         try:
             start = time.monotonic()
             signal.setitimer(signal.ITIMER_REAL, HTTP_TIMEOUT)
+            self._refresh_trust()
             return self._read(start)
         except TimeoutError:
             return 0
@@ -279,6 +290,7 @@ class StatusClient:
                 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/json',
                 'Connection': 'close',
             })
+            peer_leaf = conn.sock.getpeercert(binary_form=True) if conn.sock else None
             response = conn.getresponse()
             if response.status != 200 or response.getheader('Content-Type', '').split(';')[0] != 'application/json':
                 return 0
@@ -294,6 +306,13 @@ class StatusClient:
             if len(data) > MAX_STATUS:
                 return 0
             status = strict_json(data)
+            if self.attestor is not None:
+                try:
+                    self.attestor.observe(status, self.ssl_context, peer_leaf)
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    # Proof is optional. Bad or incomplete local maintenance
+                    # state must not change ordinary routing decisions.
+                    pass
             return lease_for(status, cfg.display_id, time.monotonic() - start)
         finally:
             conn.close()

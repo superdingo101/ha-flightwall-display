@@ -42,6 +42,15 @@ assert "--duration" not in s["routing"].get("command", [])
 compose up -d --wait --wait-timeout 90 --no-build --pull never certificates
 # No other service starts; persist credentials and renew only the leaf.
 test "$(compose ps --services --status running)" = certificates
+rotation_ready=no
+for _ in $(seq 1 30); do
+  if compose logs --no-color certificates | grep -q 'Certificate rotation: awaiting registration'; then
+    rotation_ready=yes
+    break
+  fi
+  sleep 1
+done
+test "$rotation_ready" = yes
 snapshot() {
   compose exec -T certificates python -c '
 import hashlib, pathlib
@@ -61,8 +70,16 @@ docker exec "$sandbox" ip addr add "$FLIGHTWALL_CONTROL_IP/32" dev lo
 docker exec "$sandbox" ip addr add "$FLIGHTWALL_LISTENER_IP/32" dev lo
 docker run -d --name "$display" --network "container:$sandbox" --read-only \
   --cap-drop ALL --security-opt no-new-privileges:true \
+  --env FLIGHTWALL_ROTATION_EXCHANGE=1 \
   --mount "type=volume,src=${project}_bridge-config,dst=/config,readonly" \
+  --mount "type=volume,src=${project}_rotation-exchange,dst=/exchange" \
   flightwall-bridge:ci >/dev/null
+docker exec "$display" python -c '
+from pathlib import Path
+p = Path("/exchange/.ci-probe")
+p.write_text("mailbox permissions verified")
+p.unlink()
+'
 bridge_status() {
   docker exec -i "$display" python - "$1" <<'PYBRIDGE'
 import hashlib, json, os, pathlib, socket, ssl, sys, time, urllib.request, uuid
@@ -109,3 +126,4 @@ after=$(snapshot)
 test "$(head -n 4 <<< "$before")" = "$(head -n 4 <<< "$after")"
 test "$(tail -n 1 <<< "$before")" != "$(tail -n 1 <<< "$after")"
 echo 'Isolated Compose volumes, restart, persistent identity and leaf renewal: PASS'
+

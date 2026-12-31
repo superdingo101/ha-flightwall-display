@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import math
@@ -101,6 +102,51 @@ def bridge_tls_context(endpoint: str, ca_certificate: str = "") -> ssl.SSLContex
     return context
 
 
+def additive_rotation_context(endpoint: str, current: str, offered: str) -> ssl.SSLContext:
+    """Validate an overlapping replacement without removing existing trust.
+
+    Callers must obtain the offer over the existing authenticated TLS channel.
+    This helper neither installs nor authenticates the offer itself.
+    """
+    existing = bridge_tls_context(endpoint, current)
+    replacement = bridge_tls_context(endpoint, offered)
+    if existing is None or replacement is None:
+        raise ValueError("Explicit local CA trust is required for automatic rotation")
+    before = set(existing.get_ca_certs(binary_form=True))
+    after = set(replacement.get_ca_certs(binary_form=True))
+    if len(before) != 1 or len(after) != 2 or not before < after:
+        raise ValueError("Rotation must retain the current CA and add exactly one CA")
+    return replacement
+
+
+def replacement_rotation_context(endpoint: str, current: str, offered: str, anchor: str) -> ssl.SSLContext:
+    """Replace an abandoned candidate while retaining the original trusted CA."""
+    existing = bridge_tls_context(endpoint, current)
+    replacement = bridge_tls_context(endpoint, offered)
+    if existing is None or replacement is None or type(anchor) is not str:
+        raise ValueError("Explicit rotation trust is required")
+    before = {hashlib.sha256(cert).hexdigest() for cert in existing.get_ca_certs(binary_form=True)}
+    after = {hashlib.sha256(cert).hexdigest() for cert in replacement.get_ca_certs(binary_form=True)}
+    if len(before) != 2 or len(after) != 2 or anchor not in before & after or before == after:
+        raise ValueError("Rotation retry must retain the original CA and replace one candidate")
+    return replacement
+
+
+def single_ca_context(endpoint: str, bundle: str, fingerprint: str) -> ssl.SSLContext:
+    """Build a verified context for exactly one CA already in the bundle."""
+    full = bridge_tls_context(endpoint, bundle)
+    if full is None or type(fingerprint) is not str or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None:
+        raise ValueError("Invalid explicit CA trust")
+    matches = [pem for pem in _CA_PEM.findall(bundle)
+               if hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest() == fingerprint]
+    if len(matches) != 1:
+        raise ValueError("Active CA is not in explicit trust")
+    selected = bridge_tls_context(endpoint, matches[0])
+    if selected is None or len(selected.get_ca_certs(binary_form=True)) != 1:
+        raise ValueError("Invalid active CA")
+    return selected
+
+
 def normalize_lines(line1, line2=None) -> tuple[str, str | None]:
     """Validate the original ASCII input, then uppercase for the unchanged bridge API."""
     # Validate before uppercasing so non-ASCII case expansions cannot bypass
@@ -187,7 +233,34 @@ class BridgeClient:
             raise ValueError("Bridge TLS verification must remain enabled")
         self._tls_context = tls_context
 
-    async def _request(self, method, path, body=None) -> dict:
+    async def verified_peer_leaf_sha256(self, tls_context: ssl.SSLContext | None = None) -> str | None:
+        """Observe a fresh CA- and hostname-verified TLS handshake, without HTTP."""
+        context = self._tls_context if tls_context is None else tls_context
+        if (context is None or not self._endpoint.startswith("https://") or
+                context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname):
+            return None
+        endpoint = urlsplit(self._endpoint)
+        writer = None
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(endpoint.hostname, endpoint.port or 443,
+                                        ssl=context, server_hostname=endpoint.hostname),
+                timeout=8,
+            )
+            tls = writer.get_extra_info("ssl_object")
+            peer = tls.getpeercert(binary_form=True) if tls is not None else None
+            return hashlib.sha256(peer).hexdigest() if peer else None
+        except (OSError, ValueError, asyncio.TimeoutError):
+            return None
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2)
+                except (OSError, asyncio.TimeoutError):
+                    pass
+
+    async def _request(self, method, path, body=None, *, optional_not_found=False) -> dict | None:
         try:
             async with self._session.request(
                 method,
@@ -204,6 +277,8 @@ class BridgeClient:
                 if response.status == 409:
                     raise BridgeConflict("Bridge state changed; retry as a new action")
                 if response.status == 404:
+                    if optional_not_found:
+                        return None
                     raise BridgeIncompatible("Display or API not found")
                 if response.status == 429:
                     raise BridgeError("Bridge operation rate limit reached")
@@ -239,6 +314,68 @@ class BridgeClient:
             raise BridgeIncompatible("This test integration requires exactly one enrolled display")
         return _descriptor(displays[0])
 
+    async def rotation_identity(self, display_id: str) -> str | None:
+        """Read the certificate service's pinned public HA identity."""
+        if not _uuid(display_id) or self._tls_context is None:
+            raise BridgeIncompatible("Explicit verified trust is required for CA rotation")
+        result = await self._request("GET", f"/v1/displays/{display_id}/rotation/identity",
+                                     optional_not_found=True)
+        if result is None:
+            return None
+        if (set(result) != {"public_key"} or type(result["public_key"]) is not str or
+                re.fullmatch(r"[A-Za-z0-9_-]{43}", result["public_key"]) is None):
+            raise BridgeIncompatible("Invalid HA rotation identity")
+        return result["public_key"]
+
+    async def rotation_challenge(self, display_id: str) -> dict | None:
+        """Read an optional challenge only through the enrolled TLS channel."""
+        if not _uuid(display_id) or self._tls_context is None:
+            raise BridgeIncompatible("Explicit verified trust is required for CA rotation")
+        return await self._request("GET", f"/v1/displays/{display_id}/rotation/challenge",
+                                   optional_not_found=True)
+
+    async def rotation_submit(self, display_id: str, kind: str, payload: dict) -> bool:
+        """Send a bounded registration or signed acknowledgment over verified TLS."""
+        if (not _uuid(display_id) or self._tls_context is None or
+                kind not in ("registration", "acknowledgment") or type(payload) is not dict):
+            raise BridgeIncompatible("Invalid CA rotation message")
+        result = await self._request("PUT", f"/v1/displays/{display_id}/rotation/{kind}",
+                                     payload, optional_not_found=True)
+        if result is None:
+            return False
+        if result != {"accepted": True}:
+            raise BridgeIncompatible("Invalid CA rotation response")
+        return True
+
+    async def rotation_offer(self, display_id: str, current_ca: str, *, retry_anchor: str | None = None) -> str | None:
+        """Fetch a bounded overlap through the existing explicitly trusted TLS connection."""
+        if not _uuid(display_id):
+            raise BridgeIncompatible("Invalid display identity")
+        try:
+            current_context = await asyncio.to_thread(bridge_tls_context, self._endpoint, current_ca)
+        except ValueError:
+            raise BridgeIncompatible("Explicit current trust required for CA rotation") from None
+        if (self._tls_context is None or current_context is None
+                or set(self._tls_context.get_ca_certs(binary_form=True)) !=
+                   set(current_context.get_ca_certs(binary_form=True))):
+            raise BridgeIncompatible("Explicit current trust required for CA rotation")
+        result = await self._request("GET", f"/v1/displays/{display_id}/rotation/ca",
+                                     optional_not_found=True)
+        if result is None:
+            return None
+        if set(result) != {"ca_certificate"} or type(result["ca_certificate"]) is not str:
+            raise BridgeIncompatible("Invalid CA rotation offer")
+        try:
+            if retry_anchor is None:
+                await asyncio.to_thread(additive_rotation_context, self._endpoint, current_ca,
+                                        result["ca_certificate"])
+            else:
+                await asyncio.to_thread(replacement_rotation_context, self._endpoint, current_ca,
+                                        result["ca_certificate"], retry_anchor)
+        except ValueError:
+            raise BridgeIncompatible("Invalid CA rotation offer") from None
+        return result["ca_certificate"]
+
     async def status(self, display_id: str) -> dict:
         if not _uuid(display_id):
             raise BridgeIncompatible("Invalid display identity")
@@ -263,6 +400,22 @@ class BridgeClient:
                    for key in ("leaf_expires_at", "ca_expires_at"))
         ):
             raise BridgeIncompatible("Invalid bridge TLS diagnostics")
+        if tls and "trusted_ca_sha256" in tls:
+            fingerprints = tls["trusted_ca_sha256"]
+            if (type(fingerprints) is not list or not 1 <= len(fingerprints) <= 2
+                    or any(type(item) is not str or re.fullmatch(r"[0-9a-f]{64}", item) is None
+                           for item in fingerprints)
+                    or fingerprints != sorted(set(fingerprints))):
+                raise BridgeIncompatible("Invalid bridge TLS diagnostics")
+        if tls and "active_ca_sha256" in tls:
+            active = tls["active_ca_sha256"]
+            if (type(active) is not str or re.fullmatch(r"[0-9a-f]{64}", active) is None
+                    or active not in tls.get("trusted_ca_sha256", [])):
+                raise BridgeIncompatible("Invalid bridge TLS diagnostics")
+        if tls and "leaf_sha256" in tls:
+            leaf = tls["leaf_sha256"]
+            if type(leaf) is not str or re.fullmatch(r"[0-9a-f]{64}", leaf) is None:
+                raise BridgeIncompatible("Invalid bridge TLS diagnostics")
         return result
 
     async def _mutate(self, display_id, method, fields):

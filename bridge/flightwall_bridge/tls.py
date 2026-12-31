@@ -1,10 +1,13 @@
 """Hot-reload one root-managed TLS generation without touching message state."""
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import ssl
 import stat
+
+import flightwall_trust
 
 ROOT_UID = 0
 
@@ -43,6 +46,7 @@ def verified_metadata(server, trust, address):
             return {
                 "leaf_expires_at": ssl.cert_time_to_seconds(c.getpeercert()["notAfter"]),
                 "ca_expires_at": ssl.cert_time_to_seconds(trust.get_ca_certs()[0]["notAfter"]),
+                "leaf_sha256": hashlib.sha256(c.getpeercert(binary_form=True)).hexdigest(),
             }
     raise ValueError("TLS generation validation incomplete")
 
@@ -53,6 +57,7 @@ class ReloadableTLS:
         self.ca = ca
         self.address = address
         self.generation = None
+        self.ca_data = None
         self.reload_ok = False
         self.active = None
         self.metadata = None
@@ -75,23 +80,31 @@ class ReloadableTLS:
                         stat.S_IMODE(info.st_mode) != 0o755):
                     raise ValueError("invalid TLS generation directory")
                 generation = (info.st_dev, info.st_ino, info.st_ctime_ns)
-                if generation == self.generation and self.reload_ok:
+                ca_data = flightwall_trust.read_bundle(self.ca)
+                if generation == self.generation and ca_data == self.ca_data and self.reload_ok:
                     return
                 self.generation = generation
                 _file(os.stat("cert.pem", dir_fd=fd, follow_symlinks=False), ROOT_UID, 0o444)
                 _file(os.stat("key.pem", dir_fd=fd, follow_symlinks=False), os.getuid(), 0o600)
-                _file(self.ca.lstat(), ROOT_UID, 0o444)
                 # A pinned directory FD prevents an atomic exchange between
                 # opening the certificate and the private key.
                 base = Path(f"/proc/self/fd/{fd}")
                 candidate = _context(base / "cert.pem", base / "key.pem")
-                trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-                trust.minimum_version = ssl.TLSVersion.TLSv1_2
-                trust.load_verify_locations(cafile=str(self.ca))
-                if len(trust.get_ca_certs()) != 1:
-                    raise ValueError("invalid local CA")
-                metadata = verified_metadata(candidate, trust, self.address)
-                self.active, self.metadata = candidate, metadata
+                certs, roots = flightwall_trust.contexts(ca_data)
+                matches = []
+                fingerprints = [hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert)).hexdigest()
+                                for cert in certs]
+                for fingerprint, trust in zip(fingerprints, roots):
+                    try:
+                        matches.append((fingerprint, verified_metadata(candidate, trust, self.address)))
+                    except ssl.SSLError:
+                        continue
+                if len(matches) != 1:
+                    raise ValueError("local TLS generation has no unique trusted CA")
+                active_ca, metadata = matches[0]
+                metadata['active_ca_sha256'] = active_ca
+                metadata['trusted_ca_sha256'] = sorted(fingerprints)
+                self.active, self.metadata, self.ca_data = candidate, metadata, ca_data
                 self.reload_ok = True
             finally:
                 os.close(fd)
@@ -105,4 +118,12 @@ class ReloadableTLS:
 
     def status(self):
         return {**self.metadata, "reload_ok": self.reload_ok}
+
+    def rotation_bundle(self):
+        """Offer only the verified active overlap, never keys or stale trust."""
+        if (not self.reload_ok or len(self.metadata.get("trusted_ca_sha256", [])) != 2
+                or not isinstance(self.ca_data, bytes) or len(self.ca_data) > 8192):
+            return None
+        return self.ca_data.decode("ascii")
+
 

@@ -13,7 +13,7 @@ import stat
 import subprocess
 import sys
 
-from . import lease
+from . import attestation, lease
 
 IDENTITY = 'owner-id'
 
@@ -170,8 +170,16 @@ def main(argv=None):
         lease.verify_ingress(config)
         if args.strict_gateway:
             verify_gateway(config)
+        try:
+            proof = attestation.RotationAttestor(args.state_dir, config.display_id)
+        except (OSError, ValueError):
+            # Maintenance evidence is optional; routing still fails open on
+            # its own short lease and must not depend on proof availability.
+            print('Rotation proof unavailable; normal routing continues.', flush=True)
+            proof = None
         with lease.gateway_guard():
-            lease.run(config, args.duration, route=OwnedLease(config, args.state_dir),
+            lease.run(config, args.duration, client=lease.StatusClient(config, attestor=proof),
+                      route=OwnedLease(config, args.state_dir),
                       stopped=lambda: stopped)
     except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
         print('Routing service stopped: check configuration, TLS, ownership and nftables; any target lease expires independently',

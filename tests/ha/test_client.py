@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 from ipaddress import IPv4Address
+import os
 import ssl
 from uuid import uuid4
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
@@ -18,9 +21,11 @@ import pytest
 import pytest_socket
 
 from custom_components.flightwall_display.client import (
-    BridgeClient, BridgeError, BridgeIncompatible, BridgeUnavailable, bridge_tls_context, normalize_endpoint,
+    BridgeClient, BridgeError, BridgeIncompatible, BridgeUnavailable, additive_rotation_context,
+    bridge_tls_context, normalize_endpoint, replacement_rotation_context, single_ca_context,
 )
 from flightwall_bridge.server import Enrollment, make_apps
+from flightwall_bridge.rotation_exchange import RotationExchange
 
 TOKEN = "x" * 43
 
@@ -203,6 +208,258 @@ async def test_tls_verified_and_untrusted_certificate_rejected(tmp_path):
         await server.close()
 
 
+def test_automatic_rotation_only_adds_to_explicit_existing_trust(tmp_path):
+    _, _, old_ca = _certificates(tmp_path)
+    new_dir = tmp_path / "new"
+    new_dir.mkdir()
+    _, _, new_ca = _certificates(new_dir)
+    retry_dir = tmp_path / "retry"
+    retry_dir.mkdir()
+    _, _, retry_ca = _certificates(retry_dir)
+    old, new = old_ca.read_text(), new_ca.read_text()
+    retry = retry_ca.read_text()
+    endpoint = "https://127.0.0.1:18081"
+    result = additive_rotation_context(endpoint, old, old + new)
+    assert len(result.get_ca_certs(binary_form=True)) == 2
+    old_hash = hashlib.sha256(ssl.PEM_cert_to_DER_cert(old)).hexdigest()
+    assert [hashlib.sha256(cert).hexdigest() for cert in
+            single_ca_context(endpoint, old + new, old_hash).get_ca_certs(binary_form=True)] == [old_hash]
+    with pytest.raises(ValueError):
+        single_ca_context(endpoint, old + new, "0" * 64)
+    next_context = replacement_rotation_context(endpoint, old + new, old + retry, old_hash)
+    assert len(next_context.get_ca_certs(binary_form=True)) == 2
+    for offered, anchor in ((old + new, old_hash), (new + retry, old_hash),
+                            (old + retry, "0" * 64)):
+        with pytest.raises(ValueError):
+            replacement_rotation_context(endpoint, old + new, offered, anchor)
+    for current, offered in (("", old + new), (old, new), (old, old),
+                             (old + new, old + new), (old, old + old),
+                             (old, old + new + new)):
+        with pytest.raises(ValueError):
+            additive_rotation_context(endpoint, current, offered)
+    with pytest.raises(ValueError):
+        additive_rotation_context("http://127.0.0.1:18081", old, old + new)
+
+
+async def test_rotation_offer_uses_existing_verified_connection(tmp_path):
+    cert, key, ca = _certificates(tmp_path)
+    new_dir = tmp_path / "replacement"
+    new_dir.mkdir()
+    _, _, new_ca = _certificates(new_dir)
+    old, new = ca.read_text(), new_ca.read_text()
+    offer = [old + new]
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(cert, key)
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    control, _ = make_apps(enrollment, tls_rotation_bundle=lambda: offer[0])
+    server = TestServer(control)
+    await server.start_server(ssl=server_context)
+    try:
+        endpoint = str(server.make_url("/"))
+        context = bridge_tls_context(endpoint, old)
+        async with aiohttp.ClientSession() as session:
+            client = BridgeClient(session, endpoint, TOKEN, context)
+            assert await client.rotation_offer(enrollment.display_id, old) == old + new
+            offer[0] = new
+            with pytest.raises(BridgeIncompatible):
+                await client.rotation_offer(enrollment.display_id, old)
+            offer[0] = None
+            assert await client.rotation_offer(enrollment.display_id, old) is None
+            with pytest.raises(BridgeIncompatible):
+                await client.rotation_offer(enrollment.display_id, new)
+            with pytest.raises(BridgeIncompatible):
+                await client.rotation_offer("../health", old)
+    finally:
+        await server.close()
+
+
+async def test_rotation_exchange_uses_authenticated_verified_tls(tmp_path):
+    cert, key, ca = _certificates(tmp_path)
+    mailbox = tmp_path / "mailbox"
+    mailbox.mkdir(mode=0o700)
+    challenge = tmp_path / "challenge"
+    challenge.write_text('{"nonce":"example"}')
+    challenge.chmod(0o444)
+    exchange = RotationExchange(mailbox, challenge, root_uid=os.getuid())
+    enrollment = Enrollment(str(uuid4()), "TLS exchange", "127.0.0.1", TOKEN)
+    control, _ = make_apps(enrollment, rotation_exchange=exchange)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server = TestServer(control)
+    await server.start_server(ssl=context)
+    try:
+        endpoint = str(server.make_url("/"))
+        async with aiohttp.ClientSession() as session:
+            client = BridgeClient(session, endpoint, TOKEN, bridge_tls_context(endpoint, ca.read_text()))
+            assert await client.rotation_challenge(enrollment.display_id) == {"nonce": "example"}
+            assert await client.rotation_submit(enrollment.display_id, "registration", {"identity": "value"})
+            assert (mailbox / "registration.json").read_text() == '{"identity":"value"}'
+            with pytest.raises(BridgeIncompatible):
+                await client.rotation_submit(enrollment.display_id, "other", {})
+            insecure = BridgeClient(session, "http://127.0.0.1:18081", TOKEN)
+            with pytest.raises(BridgeIncompatible):
+                await insecure.rotation_challenge(enrollment.display_id)
+    finally:
+        await server.close()
+
+
+@pytest.mark.parametrize("hass_storage", [{}])
+async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, tmp_path):
+    from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
+    from homeassistant.data_entry_flow import FlowResultType
+    from homeassistant.util.file import WriteError
+    from custom_components.flightwall_display.const import DOMAIN
+    from flightwall_bridge.state import DisplayState
+
+    cert, key, ca = _certificates(tmp_path)
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    next_cert, next_key, next_ca = _certificates(replacement)
+    old, new = ca.read_text(), next_ca.read_text()
+    roots = sorted(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+                   for pem in (old, new))
+    old_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(old)).hexdigest()
+    leaf = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    tls = {"leaf_expires_at": 1900000000, "ca_expires_at": 1900000000,
+           "reload_ok": True, "trusted_ca_sha256": roots,
+           "active_ca_sha256": old_fingerprint, "leaf_sha256": leaf}
+    offered = [new]  # Never accept a replacement that removes the current CA.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    next_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    next_context.load_cert_chain(next_cert, next_key)
+    active_context = [context]
+    context.set_servername_callback(lambda sock, _name, _initial: setattr(sock, "context", active_context[0]))
+    enrollment = Enrollment(str(uuid4()), "TLS HA rotation", "127.0.0.1", TOKEN)
+    state = DisplayState()
+    restart_on_offer = [False]
+
+    def offer_bundle():
+        if restart_on_offer[0]:
+            state.epoch = str(uuid4())
+            restart_on_offer[0] = False
+        return offered[0]
+
+    control, _ = make_apps(enrollment, state, tls_status=lambda: tls,
+                           tls_rotation_bundle=offer_bundle)
+    server = TestServer(control)
+    await server.start_server(ssl=context)
+    try:
+        flow = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+        result = await hass.config_entries.flow.async_configure(flow["flow_id"], {
+            "endpoint": str(server.make_url("/")), "token": TOKEN, "ca_certificate": old,
+        })
+        assert result["type"] == FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done()
+        entry = result["result"]
+        assert entry.state == ConfigEntryState.LOADED
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        offered[0] = old + new
+        restart_on_offer[0] = True
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        with patch.object(entry.runtime_data._rotation_store, "async_save", side_effect=OSError):
+            await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        # HA's Store can report a write failure only in its logs. A save that
+        # returns without persisting must not advance runtime trust either.
+        with patch.object(entry.runtime_data._rotation_store, "async_save", return_value=None):
+            await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        cached = {}
+
+        async def cache_without_writing(record):
+            cached.update(record)
+
+        # A cached readback must not conceal a failed durable write.
+        with patch.object(entry.runtime_data._rotation_store, "async_save", side_effect=cache_without_writing), \
+             patch.object(entry.runtime_data._rotation_store, "async_load", side_effect=lambda: cached):
+            await entry.runtime_data.async_refresh()
+        assert cached and entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        with patch.object(entry.runtime_data._rotation_store, "_async_write_data",
+                          side_effect=WriteError("simulated storage failure")):
+            await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        assert entry.data["ca_certificate"] == old
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state == ConfigEntryState.LOADED
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        # A failed candidate can be replaced without removing the original CA.
+        retry_dir = tmp_path / "retry"
+        retry_dir.mkdir()
+        _, _, retry_ca = _certificates(retry_dir)
+        retry = retry_ca.read_text()
+        retry_roots = sorted(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+                             for pem in (old, retry))
+        offered[0] = old + retry
+        tls["trusted_ca_sha256"] = retry_roots
+        tls["leaf_sha256"] = "0" * 64
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        tls["leaf_sha256"] = leaf
+        restart_on_offer[0] = True
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == retry_roots
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.runtime_data.trusted_ca_sha256 == retry_roots
+        # Persisted trust from a different enrollment must not follow this one.
+        await entry.runtime_data._rotation_store.async_save({
+            "endpoint": "https://127.0.0.2:18081", "display_id": enrollment.display_id,
+            "base_ca": old_fingerprint, "ca_certificate": old + new,
+        })
+        offered[0] = None
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.state == ConfigEntryState.LOADED
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        # Re-adopt an overlap, then prove the new CA alone before retiring it.
+        tls.update(trusted_ca_sha256=roots, active_ca_sha256=old_fingerprint, leaf_sha256=leaf)
+        offered[0] = old + new
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        new_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(new)).hexdigest()
+        tls.update(trusted_ca_sha256=[new_fingerprint], active_ca_sha256=new_fingerprint,
+                   leaf_sha256=hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_cert.read_text())).hexdigest())
+        # A status claim alone cannot retire the CA while the old leaf is active.
+        loop = asyncio.get_running_loop()
+        original_handler = loop.get_exception_handler()
+        expected_resets = []
+
+        def expected_tls_rejection(current_loop, details):
+            if (details.get("message") == "Error on transport creation for incoming connection" and
+                    isinstance(details.get("exception"), ConnectionResetError)):
+                expected_resets.append(details["exception"])
+            elif original_handler is not None:
+                original_handler(current_loop, details)
+            else:
+                current_loop.default_exception_handler(details)
+
+        loop.set_exception_handler(expected_tls_rejection)
+        try:
+            await entry.runtime_data.async_refresh()
+            await asyncio.sleep(0.05)
+        finally:
+            loop.set_exception_handler(original_handler)
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        assert entry.data["ca_certificate"] == old
+        active_context[0] = next_context
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert entry.runtime_data.trusted_ca_sha256 == [new_fingerprint]
+        assert hashlib.sha256(ssl.PEM_cert_to_DER_cert(entry.data["ca_certificate"])).hexdigest() == new_fingerprint
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.runtime_data.trusted_ca_sha256 == [new_fingerprint]
+    finally:
+        await server.close()
+
+
 def test_ca_validation(tmp_path):
     leaf, key, ca = _certificates(tmp_path)
     pem = ca.read_text()
@@ -275,16 +532,29 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
     from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
     from homeassistant.data_entry_flow import FlowResultType
     from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
     from custom_components.flightwall_display.const import DOMAIN
     from flightwall_bridge.state import DisplayState
     import msgpack
 
     cert, key, ca = _certificates(tmp_path)
+    new_dir = tmp_path / 'new-ca'
+    new_dir.mkdir()
+    next_cert, next_key, next_ca = _certificates(new_dir)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
+    replacement_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    replacement_context.load_cert_chain(next_cert, next_key)
+    active_context = [context]
+    context.set_servername_callback(lambda sock, _name, _initial: setattr(sock, "context", active_context[0]))
     enrollment = Enrollment(str(uuid4()), "TLS HA lab", "127.0.0.1", TOKEN)
     state = DisplayState()
-    control, data = make_apps(enrollment, state)
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(ca.read_text())).hexdigest()
+    leaf_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    tls = {"leaf_expires_at": 1900000000, "ca_expires_at": 1900000000,
+           "reload_ok": True, "trusted_ca_sha256": [fingerprint],
+           "active_ca_sha256": fingerprint, "leaf_sha256": leaf_fingerprint}
+    control, data = make_apps(enrollment, state, tls_status=lambda: tls)
     server = TestServer(control)
     await server.start_server(ssl=context)
     try:
@@ -292,13 +562,81 @@ async def test_real_ha_https_config_flow(hass, tmp_path):
         inputs = {"endpoint": str(server.make_url("/")), "token": TOKEN, "ca_certificate": "bad"}
         invalid = await hass.config_entries.flow.async_configure(result["flow_id"], inputs)
         assert invalid["errors"] == {"base": "invalid_connection"}
-        inputs["ca_certificate"] = ca.read_text()
+        inputs["ca_certificate"] = ca.read_text() + next_ca.read_text()
         result = await hass.config_entries.flow.async_configure(result["flow_id"], inputs)
         assert result["type"] == FlowResultType.CREATE_ENTRY
         await hass.async_block_till_done()
         entry = result["result"]
         assert entry.state == ConfigEntryState.LOADED
         assert entry.data["ca_certificate"] == inputs["ca_certificate"]
+        registry = er.async_get(hass)
+        health_id = registry.async_get_entity_id("sensor", DOMAIN, f"{enrollment.display_id}_tls_health")
+        next_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_ca.read_text())).hexdigest()
+        assert hass.states.get(health_id).attributes["ha_trusted_ca_sha256"] == sorted([fingerprint, next_fingerprint])
+        assert hass.states.get(health_id).attributes["bridge_trusted_ca_sha256"] == [fingerprint]
+        assert hass.states.get(health_id).attributes["bridge_active_ca_sha256"] == fingerprint
+        assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is False
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] is None
+        tls["trusted_ca_sha256"] = sorted([fingerprint, next_fingerprint])
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is True
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] == leaf_fingerprint
+        assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] == fingerprint
+        third_dir = tmp_path / "third-ca"
+        third_dir.mkdir()
+        _, _, third_ca = _certificates(third_dir)
+        third_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(third_ca.read_text())).hexdigest()
+        tls["trusted_ca_sha256"] = sorted([fingerprint, third_fingerprint])
+        with patch.object(entry.runtime_data.client, "rotation_offer") as offer:
+            await entry.runtime_data.async_refresh()
+        offer.assert_not_called()  # An explicitly configured second CA is never replaced.
+        assert entry.runtime_data.trusted_ca_sha256 == sorted([fingerprint, next_fingerprint])
+        tls["trusted_ca_sha256"] = sorted([fingerprint, next_fingerprint])
+        tls["active_ca_sha256"] = next_fingerprint
+        with patch.object(entry.runtime_data.client, "verified_peer_leaf_sha256", return_value=None) as probe:
+            await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert [hashlib.sha256(cert).hexdigest() for cert in
+                probe.call_args.args[0].get_ca_certs(binary_form=True)] == [next_fingerprint]
+        assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] is None
+        tls["active_ca_sha256"] = fingerprint
+        # An existing HTTP connection can still use the old certificate; the
+        # evidence must come from a fresh handshake with the replacement CA.
+        active_context[0] = replacement_context
+        tls["active_ca_sha256"] = next_fingerprint
+        tls["leaf_sha256"] = hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_cert.read_text())).hexdigest()
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] == next_fingerprint
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] == tls["leaf_sha256"]
+        original_status = entry.runtime_data.client.status
+        status_reads = []
+
+        async def restarted_during_probe(display_id):
+            result = await original_status(display_id)
+            status_reads.append(True)
+            return {**result, "epoch": str(uuid4())} if len(status_reads) == 2 else result
+
+        with patch.object(entry.runtime_data.client, "status", side_effect=restarted_during_probe):
+            await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert len(status_reads) == 2
+        assert hass.states.get(health_id).attributes["ha_verified_active_ca_sha256"] is None
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] is None
+        active_context[0] = context
+        tls["active_ca_sha256"] = fingerprint
+        tls["leaf_sha256"] = "0" * 64
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] is None
+        tls["leaf_sha256"] = leaf_fingerprint
+        tls["reload_ok"] = False
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert hass.states.get(health_id).attributes["ha_bridge_ca_trust_aligned"] is None
+        assert hass.states.get(health_id).attributes["ha_verified_bridge_leaf_sha256"] is None
+        tls["reload_ok"] = True
         devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
         assert len(devices) == 1
         await hass.services.async_call(DOMAIN, "show_message", {
@@ -325,6 +663,42 @@ async def test_reject_malformed_tls_diagnostics(tls):
         client = BridgeClient(session, str(server.make_url("/")), TOKEN)
         with pytest.raises(BridgeIncompatible):
             await client.status(enrollment.display_id)
+
+
+@pytest.mark.parametrize("fingerprints", [None, [], ["abc"], ["a" * 64] * 2,
+                                          ["a" * 64, "b" * 64, "c" * 64],
+                                          ["b" * 64, "a" * 64], ["A" * 64], [True]])
+async def test_reject_malformed_ca_fingerprints(fingerprints):
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    tls = {"reload_ok": True, "leaf_expires_at": 1800000000,
+           "ca_expires_at": 1900000000, "trusted_ca_sha256": fingerprints}
+    control, _ = make_apps(enrollment, tls_status=lambda: tls)
+    async with TestServer(control) as server, aiohttp.ClientSession() as session:
+        with pytest.raises(BridgeIncompatible):
+            await BridgeClient(session, str(server.make_url("/")), TOKEN).status(enrollment.display_id)
+
+
+@pytest.mark.parametrize("active", [None, "abc", "b" * 64, "A" * 64, True])
+async def test_reject_active_ca_outside_trust_bundle(active):
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    tls = {"reload_ok": True, "leaf_expires_at": 1800000000,
+           "ca_expires_at": 1900000000, "trusted_ca_sha256": ["a" * 64],
+           "active_ca_sha256": active}
+    control, _ = make_apps(enrollment, tls_status=lambda: tls)
+    async with TestServer(control) as server, aiohttp.ClientSession() as session:
+        with pytest.raises(BridgeIncompatible):
+            await BridgeClient(session, str(server.make_url("/")), TOKEN).status(enrollment.display_id)
+
+
+@pytest.mark.parametrize("leaf", [None, "abc", "A" * 64, True, ["a" * 64]])
+async def test_reject_malformed_leaf_fingerprint(leaf):
+    enrollment = Enrollment(str(uuid4()), "TLS lab", "127.0.0.1", TOKEN)
+    tls = {"reload_ok": True, "leaf_expires_at": 1800000000,
+           "ca_expires_at": 1900000000, "leaf_sha256": leaf}
+    control, _ = make_apps(enrollment, tls_status=lambda: tls)
+    async with TestServer(control) as server, aiohttp.ClientSession() as session:
+        with pytest.raises(BridgeIncompatible):
+            await BridgeClient(session, str(server.make_url("/")), TOKEN).status(enrollment.display_id)
 
 
 @pytest.mark.parametrize("pending", [None, "true", 1, [], {}])

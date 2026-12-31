@@ -136,6 +136,14 @@ class LauncherTests(unittest.TestCase):
                             {"ifname": "eth0", "flags": ["UP"], "addr_info": [{"local": "192.168.0.10"}]},
                         ])
                     elif a[:3] == ("docker", "run", "-d"):
+                        # The staged public CA must satisfy the controller's
+                        # strict reader, and the isolated image must receive
+                        # the sibling module imported by bridge TLS.
+                        self.assertEqual((root / 'ca.pem').stat().st_mode & 0o777, 0o444)
+                        self.assertEqual((root / 'ca.pem').read_text(), 'invented')
+                        self.assertIn(
+                            f"type=bind,source={root / 'bridge' / 'flightwall_trust.py'},target=/app/flightwall_trust.py,readonly", a)
+                        self.assertTrue((root / 'bridge' / 'flightwall_trust.py').is_file())
                         containers.add(unit)
                     elif a[:3] == ("docker", "ps", "-a"):
                         data = "\n".join(containers)
@@ -1465,3 +1473,4 @@ class HARestartHelperTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
