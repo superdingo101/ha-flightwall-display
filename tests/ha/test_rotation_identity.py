@@ -55,8 +55,10 @@ async def test_identity_is_saved_once_and_signs_exact_observation(hass):
             await identity.async_sign(challenge, lambda: observed)
     saved = await identity._store.async_load()
     await identity._store.async_save({**saved, "private_key": "invalid"})
-    with pytest.raises(ValueError, match="no longer safely stored"):
-        await identity.async_sign(challenge, lambda: observed)
+    # An in-memory cache must not conceal the changed on-disk identity.
+    with patch.object(identity._store, "async_load", return_value=saved):
+        with pytest.raises(ValueError, match="no longer safely stored"):
+            await identity.async_sign(challenge, lambda: observed)
 
 
 async def test_identity_refuses_silent_write_failure_or_replacement(hass):
@@ -85,6 +87,32 @@ async def test_corrupt_saved_identity_is_not_replaced(hass):
     with pytest.raises(ValueError, match="Invalid stored"):
         await identity.async_sign(challenge, lambda: observed)
     assert await identity._store.async_load() == corrupt
+
+
+async def test_unreadable_existing_identity_is_not_regenerated(hass):
+    challenge, observed = _fixture()
+    identity = RotationIdentity(hass, uuid4().hex, challenge["display_id"])
+    path = Path(identity._store.path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not valid JSON")
+    path.chmod(0o600)
+    with patch.object(identity._store, "async_load", return_value=None):
+        with pytest.raises(ValueError, match="could not be loaded"):
+            await identity.async_sign(challenge, lambda: observed)
+    assert path.read_text() == "not valid JSON"
+
+
+async def test_identity_storage_symlink_is_never_trusted(hass):
+    challenge, observed = _fixture()
+    identity = RotationIdentity(hass, uuid4().hex, challenge["display_id"])
+    await identity.async_sign(challenge, lambda: observed)
+    path = Path(identity._store.path)
+    target = path.with_name(path.name + "_saved")
+    path.rename(target)
+    path.symlink_to(target)
+    with pytest.raises(ValueError, match="no longer safely stored"):
+        await identity.async_sign(challenge, lambda: observed)
+    assert path.is_symlink()
 
 
 async def test_observation_is_rechecked_after_identity_storage(hass):

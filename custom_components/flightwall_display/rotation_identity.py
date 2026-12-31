@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import re
+import stat
 from uuid import UUID
 
 from cryptography.hazmat.primitives import serialization
@@ -52,6 +54,42 @@ def _decode_key(value):
     if len(raw) != 32 or _b64(raw) != value:
         raise ValueError("Invalid stored HA rotation identity")
     return raw
+
+
+def _stored_identity_matches(path, store_key, expected):
+    """Read the private HA storage file directly, bypassing HA's cache."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or
+                    before.st_nlink != 1 or stat.S_IMODE(before.st_mode) & 0o077 or
+                    not 0 < before.st_size <= 4096):
+                return False
+            raw = os.read(fd, 4097)
+            after = os.fstat(fd)
+            if (len(raw) != before.st_size or
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                    (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                return False
+        finally:
+            os.close(fd)
+
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate storage key")
+                result[key] = value
+            return result
+
+        envelope = json.loads(raw, object_pairs_hook=unique_pairs,
+                              parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid number")))
+        return (type(envelope) is dict and type(envelope.get("version")) is int and
+                envelope["version"] == 1 and envelope.get("key") == store_key and
+                envelope.get("data") == expected)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return False
 
 
 def evidence_bytes(challenge, observed, display_id):
@@ -106,15 +144,20 @@ class RotationIdentity:
                 raise ValueError("HA is stopping")
             if self._key is not None:
                 return self._key
+            existed = await self._hass.async_add_executor_job(os.path.lexists, self._store.path)
             saved = await self._store.async_load()
             if saved is None:
+                if existed or await self._hass.async_add_executor_job(os.path.lexists, self._store.path):
+                    raise ValueError("Existing HA rotation identity could not be loaded")
                 raw = Ed25519PrivateKey.generate().private_bytes(
                     serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
                     serialization.NoEncryption(),
                 )
                 saved = {"display_id": self._display_id, "private_key": _b64(raw)}
                 await self._store.async_save(saved)
-                if self._hass.state is CoreState.stopping or await self._store.async_load() != saved:
+                if (self._hass.state is CoreState.stopping or
+                        not await self._hass.async_add_executor_job(
+                            _stored_identity_matches, self._store.path, self._store.key, saved)):
                     raise ValueError("HA rotation identity was not saved")
             if (type(saved) is not dict or set(saved) != {"display_id", "private_key"} or
                     saved["display_id"] != self._display_id):
@@ -139,7 +182,9 @@ class RotationIdentity:
         raw = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
                                 serialization.NoEncryption())
         expected = {"display_id": self._display_id, "private_key": _b64(raw)}
-        if self._hass.state is CoreState.stopping or await self._store.async_load() != expected:
+        if (self._hass.state is CoreState.stopping or
+                not await self._hass.async_add_executor_job(
+                    _stored_identity_matches, self._store.path, self._store.key, expected)):
             raise ValueError("HA rotation identity is no longer safely stored")
         if self._hass.state is CoreState.stopping:
             raise ValueError("HA is stopping")
