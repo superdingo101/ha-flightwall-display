@@ -12,6 +12,7 @@ from uuid import uuid4
 from aiohttp.test_utils import TestServer
 from homeassistant.config_entries import SOURCE_USER
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import entity_registry as er
 import pytest
 import pytest_socket
 
@@ -127,7 +128,11 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
             original_identity = coordinator._rotation_identity
             coordinator._rotation_identity = RotationIdentity(hass, uuid4().hex, enrollment.display_id)
             await coordinator.async_refresh()
+            await hass.async_block_till_done()
             assert coordinator.data['ha_rotation_identity'] == 'mismatch'
+            health_id = er.async_get(hass).async_get_entity_id(
+                'sensor', 'flightwall_display', f'{enrollment.display_id}_tls_health')
+            assert hass.states.get(health_id).attributes['ha_rotation_identity'] == 'mismatch'
             coordinator._rotation_identity = original_identity
             await coordinator.async_refresh()
             assert coordinator.data['ha_rotation_identity'] == 'registered'
