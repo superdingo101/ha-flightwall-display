@@ -48,8 +48,12 @@ jobs:
   compose-rotation-acceptance:
     # Dedicated disposable runner. All three companion services use a
     # synthetic private Docker network; the certificate service uses none.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
