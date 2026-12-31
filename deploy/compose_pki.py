@@ -1110,42 +1110,11 @@ def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=Non
     return 'switched'
 
 
-def operator_confirmed_rotation_switch(pki, bridge, routing, state, network, *,
-                                       ha_confirmed_ca, ha_trust_aligned, boot_id=None, now=None):
-    """Internal gate for an operator-observed HA match and fresh controller proof.
-
-    The HA confirmation is an explicit statement by a trusted local operator,
-    not an authenticated machine-to-machine HA acknowledgment. Caller holds
-    the certificate lock; no public command invokes this yet.
-    """
-    candidate = pki / 'rotation-candidate'
-    stage.require(type(ha_confirmed_ca) is str and
-                  re.fullmatch(r'[0-9a-f]{64}', ha_confirmed_ca) and
-                  ha_trust_aligned is True and
-                  ha_confirmed_ca == _certificate_sha256(candidate / 'ca.pem'),
-                  'operator has not confirmed HA trust')
-    evidence = verify_rotation_controller(pki, bridge, routing, state, network,
-                                          boot_id=boot_id, now=now)
-    used = candidate / ('used-controller-' + evidence['nonce'] + '.json')
-    stage.require(not (used.exists() or used.is_symlink()), 'controller evidence already consumed')
-    # Consume evidence durably before creating switch intent. If interrupted,
-    # a new challenge is required rather than reusing the old receipt.
-    atomic_file(used, json_bytes({'nonce': evidence['nonce']}), 0o600)
-    current = time.monotonic_ns() if now is None else now
-    request = stage.strict_json(file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096))
-    stage.require(type(current) is int and type(request) is dict and
-                  request.get('nonce') == evidence['nonce'] and
-                  type(request.get('expires_monotonic_ns')) is int and
-                  0 <= current - evidence['issued_monotonic_ns'] <= RECEIPT_MAX_AGE_NS and
-                  current <= request['expires_monotonic_ns'], 'controller evidence expired')
-    return switch_rotation_leaf(pki, bridge, routing, network)
-
-
 def switch_rotation_leaf(pki, bridge, routing, network):
     """Internal switch primitive; caller must hold lock and verify adoption.
 
-    No public command invokes this. Its journal makes an interrupted directory
-    exchange resumable, but HA/controller authorization is not implemented.
+    Normal operation calls this only through the signed HA and controller gate.
+    Its journal makes an interrupted directory exchange resumable.
     """
     candidate = pki / 'rotation-candidate'
     marker = candidate / 'switch.json'

@@ -1411,35 +1411,22 @@ class ComposePkiTests(unittest.TestCase):
                     *self.paths, self.network, boot_id=boot, now=now + 18_000_000_001)['nonce'],
                     replacement['nonce'])
                 candidate_ca = pki._certificate_sha256(self.pki / 'rotation-candidate/ca.pem')
-                for confirmed, aligned in (('0' * 64, True), (candidate_ca, False)):
-                    with self.subTest(confirmed=confirmed, aligned=aligned), self.assertRaises(ValueError):
-                        pki.operator_confirmed_rotation_switch(*self.paths, self.network,
-                            ha_confirmed_ca=confirmed, ha_trust_aligned=aligned,
-                            boot_id=boot, now=now + 18_000_000_001)
-                with patch.object(pki, 'switch_rotation_leaf', side_effect=OSError):
-                    with self.assertRaises(OSError):
-                        pki.operator_confirmed_rotation_switch(*self.paths, self.network,
-                            ha_confirmed_ca=candidate_ca, ha_trust_aligned=True,
-                            boot_id=boot, now=now + 18_000_000_001)
+                # A fresh controller proof by itself cannot authorize the switch.
                 with self.assertRaises(ValueError):
-                    pki.operator_confirmed_rotation_switch(*self.paths, self.network,
-                        ha_confirmed_ca=candidate_ca, ha_trust_aligned=True,
-                        boot_id=boot, now=now + 18_000_000_002)
-                third = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
-                                                     now=now + 18_000_000_003)
-                self.assertNotEqual(third['nonce'], replacement['nonce'])
-            reporter.clock = lambda: now + 19_000_000_000
-            reporter.observe(status, context, leaf_der)
-            with pki.locked(self.pki):
-                pki.operator_confirmed_rotation_switch(*self.paths, self.network,
-                    ha_confirmed_ca=candidate_ca, ha_trust_aligned=True,
-                    boot_id=boot, now=now + 19_000_000_001)
+                    pki.acknowledged_rotation_switch(*self.paths, self.network, {},
+                                                     boot_id=boot, now=now + 18_000_000_001)
+                self.assertFalse((self.pki / 'rotation-candidate/switch.json').exists())
+                # The remaining assertions exercise the leaf primitive and
+                # independent post-switch controller observation.
+                used = self.pki / 'rotation-candidate' / ('used-controller-' + replacement['nonce'] + '.json')
+                pki.atomic_file(used, pki.json_bytes({'nonce': replacement['nonce']}), 0o600)
+                pki.switch_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
                 self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(),
                                  (self.pki / 'rotation-candidate/cert.pem').read_bytes())
                 post = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
                                                      now=now + 20_000_000_000,
                                                      after_switch=True)
-                self.assertNotEqual(post['nonce'], third['nonce'])
+                self.assertNotEqual(post['nonce'], replacement['nonce'])
                 self.assertEqual(post['active_ca_sha256'], candidate_ca)
                 with self.assertRaises(ValueError):
                     pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,

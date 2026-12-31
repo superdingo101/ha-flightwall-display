@@ -244,14 +244,10 @@ lease.StatusClient(config, attestor=proof).read()
                         with pki.locked(pki_dir):
                             self.assertEqual(pki.verify_rotation_controller(*paths, network)['nonce'],
                                              challenge['nonce'])
-                            # A real operator must separately inspect HA's
-                            # configured trust. This fixture simulates that
-                            # confirmation; the controller proof is real.
-                            pki.operator_confirmed_rotation_switch(
-                                *paths, network,
-                                ha_confirmed_ca=pki._certificate_sha256(
-                                    pki_dir / 'rotation-candidate/ca.pem'),
-                                ha_trust_aligned=True)
+                            # Exercise the leaf primitive here; signed HA authorization is tested separately.
+                            used = pki_dir / 'rotation-candidate' / ('used-controller-' + challenge['nonce'] + '.json')
+                            pki.atomic_file(used, pki.json_bytes({'nonce': challenge['nonce']}), 0o600)
+                            pki.switch_rotation_leaf(pki_dir, bridge, routing, network)
                         new_ca = (pki_dir / 'rotation-candidate/ca.pem').read_bytes()
                         new_trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                         new_trust.load_verify_locations(cadata=new_ca.decode())
