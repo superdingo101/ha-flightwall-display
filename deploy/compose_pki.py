@@ -733,12 +733,16 @@ def verify_ha_rotation_evidence(pki, bridge, routing, state, network, evidence, 
                   type(evidence['challenge'].get('created_monotonic_ns')) is int and
                   type(evidence['challenge'].get('expires_monotonic_ns')) is int,
                   'HA proof does not match current rotation')
-    pinned = file_bytes(pki / 'installation/ha-identity.pub', 0o600, limit=128).decode('ascii').strip()
+    pin_path = pki / 'installation/ha-identity.pub'
+    pin_bytes = file_bytes(pin_path, 0o600, limit=128)
+    pinned = pin_bytes.decode('ascii').strip()
     public = _decode_ha_proof_bytes(evidence['public_key'], 32)
     stage.require(evidence['public_key'] == pinned, 'HA identity does not match pinned enrollment')
     signature = _decode_ha_proof_bytes(evidence['signature'], 64)
-    used = pki / 'rotation-candidate' / ('used-ha-' + controller['nonce'] + '.json')
-    stage.require(not (used.exists() or used.is_symlink()), 'HA evidence already consumed')
+    used = [pki / 'rotation-candidate' / (prefix + controller['nonce'] + '.json')
+            for prefix in ('used-ha-', 'used-controller-')]
+    stage.require(not any(path.exists() or path.is_symlink() for path in used),
+                  'rotation evidence already consumed')
     message = HA_EVIDENCE_DOMAIN + json.dumps(challenge, sort_keys=True, separators=(',', ':'),
                                              ensure_ascii=True).encode('ascii')
     with tempfile.TemporaryDirectory(prefix='flightwall-ha-proof-') as temp:
@@ -752,7 +756,9 @@ def verify_ha_rotation_evidence(pki, bridge, routing, state, network, evidence, 
                           '-in', directory / 'message')
         except (subprocess.SubprocessError, OSError):
             raise ValueError('HA rotation signature verification failed') from None
-    stage.require(file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096) == request_bytes and
+    stage.require(not any(path.exists() or path.is_symlink() for path in used) and
+                  file_bytes(pin_path, 0o600, limit=128) == pin_bytes and
+                  file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096) == request_bytes and
                   verify_rotation_controller(pki, bridge, routing, state, network,
                       after_switch=after_switch, boot_id=boot_id, now=now) == controller,
                   'controller evidence changed during HA verification')

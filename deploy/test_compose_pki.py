@@ -1049,6 +1049,12 @@ class ComposePkiTests(unittest.TestCase):
                 pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
                                                 boot_id=boot, now=current)
             used.unlink()
+            controller_used = self.pki / 'rotation-candidate' / ('used-controller-' + request['nonce'] + '.json')
+            pki.atomic_file(controller_used, pki.json_bytes({'nonce': request['nonce']}), 0o600)
+            with self.assertRaises(ValueError):
+                pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
+                                                boot_id=boot, now=current)
+            controller_used.unlink()
             original_openssl = stage.openssl
             challenge_path = self.state / pki.ROTATION_CHALLENGE
             original_challenge = challenge_path.read_bytes()
@@ -1065,6 +1071,19 @@ class ComposePkiTests(unittest.TestCase):
                     pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
                                                     boot_id=boot, now=current)
             challenge_path.write_bytes(original_challenge)
+            original_pin = pin.read_bytes()
+
+            def change_pin_after_verify(*args):
+                result = original_openssl(*args)
+                if args[:2] == ('pkeyutl', '-verify'):
+                    pin.write_text(base64.urlsafe_b64encode(b'z' * 32).rstrip(b'=').decode() + '\n')
+                return result
+
+            with patch.object(stage, 'openssl', side_effect=change_pin_after_verify):
+                with self.assertRaises(ValueError):
+                    pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
+                                                    boot_id=boot, now=current)
+            pin.write_bytes(original_pin)
             self.assertEqual(pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
                                                             boot_id=boot, now=current)['nonce'], request['nonce'])
             pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
