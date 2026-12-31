@@ -1248,6 +1248,9 @@ def resume_rotation_leaf_switch(pki, bridge, routing, network):
 
 def abort_rotation_leaf_switch(pki, bridge, routing, network):
     """Restore the verified old leaf and old-only trust, with durable recovery."""
+    journal = pki / 'retirement.json'
+    stage.require(not (journal.exists() or journal.is_symlink()),
+                  'finish journaled retirement before aborting')
     candidate = pki / 'rotation-candidate'
     switching = candidate / 'switch.json'
     rollback = candidate / 'switch-rollback.json'
@@ -1278,6 +1281,7 @@ def abort_rotation_leaf_switch(pki, bridge, routing, network):
         stage.require(all(file_bytes(path / 'ca.pem', 0o444) == old_ca
                           for path in (bridge, routing)), 'old trust not restored')
     file_bytes(rollback, 0o600)
+    remove_pending(pki / 'retirement-next')
     rollback.unlink()
     certs.fsync_directory(candidate)
     return old_ca

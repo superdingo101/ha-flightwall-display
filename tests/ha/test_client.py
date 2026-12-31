@@ -331,6 +331,9 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
         assert entry.state == ConfigEntryState.LOADED
         assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
         offered[0] = old + new
+        restart_on_offer[0] = True
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
         with patch.object(entry.runtime_data._rotation_store, "async_save", side_effect=OSError):
             await entry.runtime_data.async_refresh()
         assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]

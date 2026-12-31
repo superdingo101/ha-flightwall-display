@@ -138,6 +138,15 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
             clock[0] += 1
             await hass.async_add_executor_job(controller_receipt)
             assert await hass.async_add_executor_job(tick) == 'awaiting_home_assistant'
+            # A cached in-memory overlap must not mask lost durable trust.
+            saved_trust = Path(entry.runtime_data._rotation_store.path)
+            saved_bytes = saved_trust.read_bytes()
+            saved_trust.unlink()
+            await entry.runtime_data.async_refresh()
+            assert entry.runtime_data.data['ha_rotation_identity'] == 'unavailable'
+            assert not (mailbox / 'acknowledgment.json').exists()
+            saved_trust.write_bytes(saved_bytes)
+            saved_trust.chmod(0o600)
             await entry.runtime_data.async_refresh()
             assert await hass.async_add_executor_job(tick) == 'switched'
             active[0] = await hass.async_add_executor_job(server_context)

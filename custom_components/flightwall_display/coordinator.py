@@ -90,13 +90,20 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
             self._rotation_registered = True
 
     async def _acknowledge_rotation(self, status, verified_leaf, verified_ca):
-        if not verified_leaf or not verified_ca:
+        if (not verified_leaf or not verified_ca or self._rotation_store is None or
+                self._rotation_base is None):
             return
         challenge = await self.client.rotation_challenge(self.display_id)
         if challenge is None:
             return
         tls = status.get("tls") or {}
         snapshot = dict(self._entry.data)
+        saved_trust = {"endpoint": snapshot[CONF_ENDPOINT], "display_id": self.display_id,
+                       "base_ca": self._rotation_base, "ca_certificate": self._current_ca}
+        if not await self.hass.async_add_executor_job(
+                _stored_record_matches, self._rotation_store.path, self._rotation_store.key, saved_trust):
+            self._rotation_identity_state = "unavailable"
+            return
         observation = {"display_id": self.display_id, "bridge_epoch": status.get("epoch"),
                        "roots": self.trusted_ca_sha256, "active_ca_sha256": verified_ca,
                        "leaf_sha256": verified_leaf}
@@ -112,6 +119,10 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         except (HomeAssistantError, OSError, ValueError):
             self._rotation_identity_state = "unavailable"
             raise
+        if not await self.hass.async_add_executor_job(
+                _stored_record_matches, self._rotation_store.path, self._rotation_store.key, saved_trust):
+            self._rotation_identity_state = "unavailable"
+            return
         pinned = await self.client.rotation_identity(self.display_id)
         if pinned != evidence["public_key"]:
             self._rotation_identity_state = "mismatch" if pinned is not None else "pending"
@@ -202,8 +213,8 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         if (fresh_tls.get("reload_ok") is not True or
                 fresh_tls.get("trusted_ca_sha256") != roots or
                 fresh_tls.get("active_ca_sha256") != base or
-                (retry and (fresh.get("epoch") != status.get("epoch") or
-                            fresh_tls.get("leaf_sha256") != tls.get("leaf_sha256"))) or
+                fresh.get("epoch") != status.get("epoch") or
+                not tls.get("leaf_sha256") or fresh_tls.get("leaf_sha256") != tls.get("leaf_sha256") or
                 self._entry.data != snapshot):
             raise ValueError("rotation state changed during adoption")
         record = {

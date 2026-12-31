@@ -1217,7 +1217,7 @@ class ComposePkiTests(unittest.TestCase):
         self.run_setup()
 
     def test_retirement_recovers_after_interrupted_promotion(self):
-        for failure in ('exchange', 'trust', 'cleanup'):
+        for failure in ('exchange', 'trust', 'second_trust', 'cleanup', 'previous_cleanup'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
@@ -1241,12 +1241,15 @@ class ComposePkiTests(unittest.TestCase):
                             raise OSError('simulated crash after exchange')
 
                         target = patch.object(certs, 'exchange', side_effect=interrupt)
-                    elif failure == 'trust':
+                    elif failure in ('trust', 'second_trust'):
                         original = pki._replace_overlap
+                        calls = [0]
 
                         def interrupt(*args):
                             original(*args)
-                            raise OSError('simulated crash after trust publication')
+                            calls[0] += 1
+                            if calls[0] == (1 if failure == 'trust' else 2):
+                                raise OSError('simulated crash after trust publication')
 
                         target = patch.object(pki, '_replace_overlap', side_effect=interrupt)
                     else:
@@ -1254,7 +1257,7 @@ class ComposePkiTests(unittest.TestCase):
 
                         def interrupt(path):
                             original(path)
-                            if path.name == 'rotation-candidate':
+                            if path.name == ('rotation-candidate' if failure == 'cleanup' else 'retirement-next'):
                                 raise OSError('simulated crash during cleanup')
 
                         target = patch.object(pki, 'remove_pending', side_effect=interrupt)
@@ -1266,6 +1269,31 @@ class ComposePkiTests(unittest.TestCase):
                 self.assertEqual((routing / 'ca.pem').read_bytes(), new_ca)
                 self.assertFalse((authority / 'retirement.json').exists())
                 self.assertFalse((authority / 'rotation-candidate').exists())
+
+    def test_interrupted_retirement_staging_is_retryable_and_abort_cleans_it(self):
+        self.run_setup()
+        authority = self.pki / 'installation'
+        stage.write(authority / 'ha-identity.pub', b'a' * 43 + b'\n', 0o600)
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.switch_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+            original = pki.atomic_file
+            calls = [0]
+
+            def interrupt(*args, **kwargs):
+                original(*args, **kwargs)
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise OSError('simulated staging interruption')
+
+            with patch.object(pki, 'atomic_file', side_effect=interrupt), self.assertRaises(OSError):
+                pki.prepare_rotation_retirement(self.pki, self.bridge, self.routing, self.network)
+            self.assertFalse((self.pki / 'retirement.json').exists())
+            record = pki.prepare_rotation_retirement(self.pki, self.bridge, self.routing, self.network)
+            self.assertEqual(record['version'], 1)
+            pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
+            self.assertFalse((self.pki / 'retirement-next').exists())
 
     def test_controller_proof_is_fresh_bound_and_not_ha_adoption(self):
         self.run_setup()
