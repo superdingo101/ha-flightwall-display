@@ -176,6 +176,8 @@ with p.locked(Path('/pki')):
     await wait_refresh(lambda: set(coordinator.trusted_ca_sha256) == {old_fingerprint, candidate_fingerprint})
     overlap_status = await coordinator.client.status(identity['display_id'])
     assert overlap_status['tls']['active_ca_sha256'] == old_fingerprint
+    assert coordinator.data['ha_verified_active_ca_sha256'] == old_fingerprint
+    assert coordinator.data['ha_verified_bridge_leaf_sha256'] == overlap_status['tls']['leaf_sha256']
     await asyncio.sleep(7)
     await refresh()
     assert await hass.async_add_executor_job(read, "from pathlib import Path; print(Path('/pki/installation/ca.pem').read_text())") == old_ca
