@@ -1,8 +1,10 @@
 """Real loopback HTTP traffic against both bridge listeners, no vendor calls."""
 import asyncio
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
+import aiohttp
 from aiohttp.test_utils import TestClient, TestServer
 import msgpack
 
@@ -103,6 +105,22 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["desired_state"], "idle")
         self.assertEqual(lease_for(status, self.enrollment.display_id, 0), 0)
 
+    async def test_incomplete_device_response_does_not_count_as_delivery(self):
+        await self.call("PUT", self.path + "/message", 200, headers=self.headers, json=self.body())
+        with patch("aiohttp.web_protocol.RequestHandler.log_exception"), \
+                patch("flightwall_bridge.server.web.Response.write_eof",
+                      side_effect=ConnectionResetError("simulated disconnect")):
+            with self.assertRaises((aiohttp.ClientError, asyncio.TimeoutError, ConnectionError)):
+                async with self.data.post("/v2/flights", data=b"poll") as response:
+                    await asyncio.wait_for(response.read(), timeout=2)
+        self.now += 11
+        pending = await self.call("GET", self.path, 200, headers=self.headers)
+        self.assertTrue(pending["delivery_pending"])
+        self.assertIsNone(pending["last_served_revision"])
+        self.assertEqual(pending["desired_state"], "message")
+        self.assertEqual((await self.poll())["f"][0]["orig"], "ABCDEFGHIJKLMNOPQRST")
+        self.assertEqual((await self.call("GET", self.path, 200, headers=self.headers))["desired_state"], "idle")
+
     async def test_unrelated_source_even_with_forged_header(self):
         control, data = make_apps(Enrollment(str(uuid4()), "Other", "127.0.0.2", "b" * 43))
         async with TestClient(TestServer(data)) as stranger:
@@ -132,3 +150,5 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         index = next(i for i, r in enumerate(results) if r[0] == 200)
         self.assertEqual(await submit((body1, body2)[index]), results[index])
         self.assertEqual(self.state.revision, 1)
+
+
