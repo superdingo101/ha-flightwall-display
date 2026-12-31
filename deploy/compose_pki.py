@@ -1004,6 +1004,7 @@ def resume_rotation_retirement(pki, bridge, routing, network):
     """Complete a journaled CA promotion and remove old trust and keys."""
     journal, authority, previous = (pki / 'retirement.json', pki / 'installation',
                                     pki / 'retirement-next')
+    cleanup = pki / 'retirement-cleanup'
     record = stage.strict_json(file_bytes(journal, 0o600, limit=1024))
     stage.require(type(record) is dict and set(record) == {'version', 'old_ca', 'new_ca'} and
                   type(record['version']) is int and record['version'] == 1 and
@@ -1030,6 +1031,8 @@ def resume_rotation_retirement(pki, bridge, routing, network):
     file_bytes(authority / 'identity.json', 0o600)
     file_bytes(authority / 'ha-identity.pub', 0o600)
     if previous.exists() or previous.is_symlink():
+        stage.require(not (cleanup.exists() or cleanup.is_symlink()),
+                      'conflicting retirement cleanup')
         old = file_bytes(previous / 'ca.pem', 0o444)
         stage.require(hashlib.sha256(old).hexdigest() == record['old_ca'] and
                       file_bytes(previous / 'identity.json', 0o600) == file_bytes(authority / 'identity.json', 0o600) and
@@ -1037,10 +1040,17 @@ def resume_rotation_retirement(pki, bridge, routing, network):
                       'previous authority differs')
         for path in (bridge, routing):
             _replace_overlap(path / 'ca.pem', old + active_ca, active_ca)
+        # Once both copies are verified, move the validated old authority to
+        # a cleanup-only path. Its contents may then be partially removed on
+        # crash without making the journal depend on files that no longer exist.
+        stage.require(all(file_bytes(path / 'ca.pem', 0o444) == active_ca for path in (bridge, routing)),
+                      'retirement trust copies incomplete')
+        os.rename(previous, cleanup)
+        certs.fsync_directory(pki)
     else:
         stage.require(all(file_bytes(path / 'ca.pem', 0o444) == active_ca for path in (bridge, routing)),
                       'retirement trust copies incomplete')
-    for path in (pki / 'rotation-candidate', bridge / '.rotation-leaf', previous):
+    for path in (pki / 'rotation-candidate', bridge / '.rotation-leaf', cleanup):
         remove_pending(path)
     journal.unlink()
     certs.fsync_directory(pki)

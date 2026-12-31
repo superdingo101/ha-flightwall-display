@@ -1368,7 +1368,8 @@ class ComposePkiTests(unittest.TestCase):
                         self.assertEqual((routing / 'ca.pem').read_bytes(), original_ca)
 
     def test_retirement_recovers_after_interrupted_promotion(self):
-        for failure in ('exchange', 'trust', 'second_trust', 'cleanup', 'previous_cleanup'):
+        for failure in ('exchange', 'trust', 'second_trust', 'cleanup', 'previous_cleanup',
+                        'partial_ca.pem', 'partial_identity.json', 'partial_ha-identity.pub'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
@@ -1403,12 +1404,22 @@ class ComposePkiTests(unittest.TestCase):
                                 raise OSError('simulated crash after trust publication')
 
                         target = patch.object(pki, '_replace_overlap', side_effect=interrupt)
+                    elif failure.startswith('partial_'):
+                        original = pki.shutil.rmtree
+
+                        def interrupt(path):
+                            if path.name == 'retirement-cleanup':
+                                (path / failure.removeprefix('partial_')).unlink()
+                                raise OSError('simulated crash during old authority cleanup')
+                            return original(path)
+
+                        target = patch.object(pki.shutil, 'rmtree', side_effect=interrupt)
                     else:
                         original = pki.remove_pending
 
                         def interrupt(path):
                             original(path)
-                            if path.name == ('rotation-candidate' if failure == 'cleanup' else 'retirement-next'):
+                            if path.name == ('rotation-candidate' if failure == 'cleanup' else 'retirement-cleanup'):
                                 raise OSError('simulated crash during cleanup')
 
                         target = patch.object(pki, 'remove_pending', side_effect=interrupt)
@@ -1420,6 +1431,7 @@ class ComposePkiTests(unittest.TestCase):
                 self.assertEqual((routing / 'ca.pem').read_bytes(), new_ca)
                 self.assertFalse((authority / 'retirement.json').exists())
                 self.assertFalse((authority / 'rotation-candidate').exists())
+                self.assertFalse((authority / 'retirement-cleanup').exists())
 
     def test_interrupted_retirement_staging_is_retryable_and_abort_cleans_it(self):
         self.run_setup()
