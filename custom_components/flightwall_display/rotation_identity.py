@@ -94,7 +94,10 @@ class RotationIdentity:
         self._display_id = display_id
         self._store = Store(hass, 1, f"{DOMAIN}_rotation_identity_{entry_id}", private=True,
                             atomic_writes=True)
-        self._lock = asyncio.Lock()
+        # Reloads may briefly create two coordinator objects for one entry.
+        # Share the creation lock so they cannot persist different keys.
+        locks = hass.data.setdefault(f"{DOMAIN}_rotation_identity_locks", {})
+        self._lock = locks.setdefault(entry_id, asyncio.Lock())
         self._key = None
 
     async def _load_key(self):

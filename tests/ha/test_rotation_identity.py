@@ -39,8 +39,9 @@ async def test_identity_is_saved_once_and_signs_exact_observation(hass):
     challenge, observed = _fixture()
     entry_id = uuid4().hex
     identity = RotationIdentity(hass, entry_id, challenge["display_id"])
+    simultaneous_reload = RotationIdentity(hass, entry_id, challenge["display_id"])
     first, concurrent = await asyncio.gather(identity.async_sign(challenge, lambda: observed),
-                                             identity.async_sign(challenge, lambda: observed))
+                                             simultaneous_reload.async_sign(challenge, lambda: observed))
     assert first == concurrent
     public = Ed25519PublicKey.from_public_bytes(_decode(first["public_key"]))
     public.verify(_decode(first["signature"]), evidence_bytes(challenge, observed, challenge["display_id"]))
