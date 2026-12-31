@@ -84,6 +84,10 @@
           "name": "Message line 2",
           "description": "Optional 1–20 ASCII letters, digits or spaces. Lowercase is automatically converted to uppercase. Leave blank for no second line."
         },
+        "headline": {
+          "name": "Message heading",
+          "description": "Optional 1–14 ASCII letters, digits or spaces. Lowercase is converted to uppercase. Defaults to HOME ASSISTANT. Requires a compatible bridge."
+        },
         "duration": {
           "name": "Duration",
           "description": "Minimum message lifetime in seconds. If no device poll is served during that time, wait up to two additional minutes. A served poll does not confirm the display rendered the message."

@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import aiohttp
 
-from .const import API_VERSION, FULL_ROW_WIDTH, MAX_TTL, MIN_TTL
+from .const import API_VERSION, FULL_ROW_WIDTH, HEADLINE_WIDTH, MAX_TTL, MIN_TTL
 
 _LOCAL = tuple(ipaddress.IPv4Network(net) for net in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
@@ -114,6 +114,14 @@ def normalize_lines(line1, line2=None) -> tuple[str, str | None]:
     return line1.upper(), line2.upper() if line2 is not None else None
 
 
+def normalize_headline(value: str) -> str:
+    """Accept only the conservative, tested-size ASCII heading."""
+    if (type(value) is not str or len(value) > HEADLINE_WIDTH
+            or not _TEXT.fullmatch(value) or not value.strip()):
+        raise ValueError(f"Headline requires 1-{HEADLINE_WIDTH} ASCII letters, digits or spaces")
+    return value.upper()
+
+
 def _uuid(value) -> bool:
     if type(value) is not str:
         return False
@@ -155,6 +163,8 @@ def _descriptor(value):
         or value.get("tested_firmware") != "4.2.6"
         or type(cap) is not dict
         or cap.get("profile") != "no_logo_three_line"
+        or ("headline_width" in cap and (type(cap["headline_width"]) is not int
+                                           or cap["headline_width"] != HEADLINE_WIDTH))
         or type(cap.get("full_row_width")) is not int
         or cap["full_row_width"] != FULL_ROW_WIDTH
         or cap.get("glyphs") != "uppercase_ascii_digits_space"
@@ -258,6 +268,8 @@ class BridgeClient:
     async def _mutate(self, display_id, method, fields):
         # Never retry a failed mutation blindly; fresh status is always read first.
         status = await self.status(display_id)
+        if "headline" in fields and status["capabilities"].get("headline_width") != HEADLINE_WIDTH:
+            raise BridgeIncompatible("The bridge does not support custom message headlines")
         body = {
             "epoch": status["epoch"],
             "expected_revision": status["revision"],
@@ -269,11 +281,14 @@ class BridgeClient:
             raise BridgeIncompatible("Invalid bridge receipt; action outcome may be unknown")
         return receipt
 
-    async def show(self, display_id, line1, line2, duration):
+    async def show(self, display_id, line1, line2, duration, *, headline=None):
         line1, line2 = normalize_lines(line1, line2)
         if type(duration) is not int or not MIN_TTL <= duration <= MAX_TTL:
             raise ValueError("Duration must be an integer from 10 to 3600 seconds")
-        return await self._mutate(display_id, "PUT", {"line1": line1, "line2": line2, "ttl_seconds": duration})
+        fields = {"line1": line1, "line2": line2, "ttl_seconds": duration}
+        if headline is not None:
+            fields["headline"] = normalize_headline(headline)
+        return await self._mutate(display_id, "PUT", fields)
 
     async def clear(self, display_id):
         return await self._mutate(display_id, "DELETE", {})
