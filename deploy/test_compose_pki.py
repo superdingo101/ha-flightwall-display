@@ -72,6 +72,8 @@ class ComposePkiTests(unittest.TestCase):
             self.run_setup()
         authority = self.pki / 'installation'
         self.assertLessEqual(pki._available_leaf_days(authority / 'ca.pem'), 43)
+        self.assertLess(pki._available_leaf_days(self.bridge / 'tls/cert.pem'),
+                        pki._available_leaf_days(authority / 'ca.pem'))
         self.assertTrue(certs.valid_for(self.bridge / 'tls/cert.pem', 30 * certs.DAY))
         pki.verify_pair(self.bridge / 'tls/cert.pem', self.bridge / 'tls/key.pem',
                         authority / 'ca.pem', self.network['control'])
