@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from aiohttp import web
 
-from .protocol import CONTENT_TYPE, FULL_ROW_WIDTH
+from .protocol import CONTENT_TYPE, FULL_ROW_WIDTH, HEADLINE_WIDTH
 from .state import ControlError, DisplayState, MAX_TTL, MIN_TTL, valid_uuid
 
 API_VERSION = 1
@@ -57,6 +57,7 @@ class Enrollment:
             "capabilities": {
                 "profile": "no_logo_three_line",
                 "full_row_width": FULL_ROW_WIDTH,
+                "headline_width": HEADLINE_WIDTH,
                 "max_ttl_seconds": MAX_TTL,
                 "min_ttl_seconds": MIN_TTL,
                 "glyphs": "uppercase_ascii_digits_space",

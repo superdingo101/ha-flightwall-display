@@ -58,6 +58,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(health, {"api_version": 1, "ready": True})
         descriptors = await self.call("GET", "/v1/displays", 200, headers=self.headers)
         self.assertEqual(descriptors["displays"][0]["id"], self.enrollment.display_id)
+        self.assertEqual(descriptors["displays"][0]["capabilities"]["headline_width"], 14)
         self.assertEqual(await self.poll(), {"v": 1, "f": []})
         result = await self.call("PUT", self.path + "/message", 200, headers=self.headers, json=self.body())
         status = await self.call("GET", self.path, 200, headers=self.headers)

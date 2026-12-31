@@ -33,3 +33,7 @@ Both message lines must contain at most 20 ASCII letters, digits and spaces. Low
 On a disposable or deliberately selected Home Assistant test instance, create a test helper whose state can be changed safely. Use an automation modeled on the example above, mapping the helper's possible values to short alphabetic text. Trigger each state and verify the physical display changes; then check clear or expiry returns to normal flight display. Do not operate a real garage door merely to test display integration.
 
 The automated suite exercises an HA template through the action and a simulated device poll. Physical entity-to-display behavior depends on your gateway and hardware.
+
+## Optional message heading
+
+With a compatible bridge, add `headline: HOME STATUS` to a `show_message` action to replace the default `HOME ASSISTANT` heading for that message. The heading accepts 1–14 ASCII letters, digits and spaces; lowercase is converted to uppercase. Choose a heading that makes it clear the content is a Home Assistant message. Omitting it keeps the existing default. Older bridges continue to work with actions that omit this field, but reject the custom heading until upgraded. Heading placement and clipping depend on the selected display layout; verify it on your device.

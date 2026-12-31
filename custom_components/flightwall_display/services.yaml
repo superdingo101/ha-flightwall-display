@@ -9,6 +9,10 @@ show_message:
       required: true
       selector:
         text:
+    headline:
+      required: false
+      selector:
+        text:
     line2:
       required: false
       selector:

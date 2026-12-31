@@ -156,6 +156,24 @@ async def test_invalid_action_and_unknown_target(hass, local_bridge):
     assert local_bridge[0].revision == 0
 
 
+async def test_custom_heading_action_and_validation(hass, local_bridge):
+    entry = await setup_entry(hass, local_bridge)
+    device = get_device(hass, entry)
+    await hass.services.async_call(DOMAIN, "show_message", {
+        "device_id": device.id, "line1": "Garage open", "headline": "home status",
+    }, blocking=True)
+    record = (await poll(local_bridge[4]))["f"][0]
+    assert record["al_name"] == record["al_short"] == "HOME STATUS"
+    assert record["orig"] == "GARAGE OPEN"
+    revision = local_bridge[0].revision
+    for invalid in ("bad!", " ", "é"):
+        with pytest.raises(ServiceValidationError):
+            await hass.services.async_call(DOMAIN, "show_message", {
+                "device_id": device.id, "line1": "VALID", "headline": invalid,
+            }, blocking=True)
+        assert local_bridge[0].revision == revision
+
+
 async def test_unavailable_bridge_and_recovery(hass, local_bridge):
     from custom_components.flightwall_display.client import BridgeUnavailable
 
@@ -265,13 +283,16 @@ async def test_admin_action_and_ha_template(hass, local_bridge, hass_read_only_u
     hass.states.async_set("sensor.lab_garage", "closed")
     script = Script(hass, SCRIPT_SCHEMA([{
         "action": "flightwall_display.show_message",
-        "data": {"device_id": device.id, "line1": "{{ 'Garage ' + states('sensor.lab_garage') }}", "duration": 60},
+        "data": {"device_id": device.id, "line1": "{{ 'Garage ' + states('sensor.lab_garage') }}",
+                 "headline": "{{ 'Status ' + states('sensor.lab_garage') }}", "duration": 60},
     }]), "Test template", DOMAIN)
     await script.async_run(context=Context())
-    assert (await poll(local_bridge[4]))["f"][0]["orig"] == "GARAGE CLOSED"
+    record = (await poll(local_bridge[4]))["f"][0]
+    assert (record["orig"], record["al_name"]) == ("GARAGE CLOSED", "STATUS CLOSED")
     hass.states.async_set("sensor.lab_garage", "open")
     await script.async_run(context=Context())
-    assert (await poll(local_bridge[4]))["f"][0]["orig"] == "GARAGE OPEN"
+    record = (await poll(local_bridge[4]))["f"][0]
+    assert (record["orig"], record["al_name"]) == ("GARAGE OPEN", "STATUS OPEN")
 
 @pytest.mark.parametrize(("line1", "line2", "expected1", "expected2"), [
     ("Garage closed", "Dinner at 6pm", "GARAGE CLOSED", "DINNER AT 6PM"),

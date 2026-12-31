@@ -129,7 +129,7 @@ class DisplayState:
         optional: set[str] = set()
         if operation == "set":
             required |= {"line1", "ttl_seconds"}
-            optional = {"line2"}
+            optional = {"line2", "headline"}
         if not required <= body.keys() or body.keys() - required - optional:
             raise ControlError("invalid_request")
         epoch = body["epoch"]
@@ -153,6 +153,7 @@ class DisplayState:
                 payload = encode_message(
                     body["line1"], body.get("line2"),
                     fixture_id=(self.revision % 999) + 1,
+                    **({"headline": body["headline"]} if "headline" in body else {}),
                 )
             except ValueError:
                 raise ControlError("invalid_text") from None
@@ -183,4 +184,3 @@ class DisplayState:
             digest, now + RETRY_WINDOW, receipt
         )
         return receipt
-

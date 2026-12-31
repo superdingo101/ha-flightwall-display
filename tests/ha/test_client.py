@@ -30,6 +30,30 @@ from flightwall_bridge.rotation_exchange import RotationExchange
 TOKEN = "x" * 43
 
 
+async def test_custom_heading_rejects_legacy_bridge_without_mutating():
+    from unittest.mock import AsyncMock
+
+    async with aiohttp.ClientSession() as session:
+        client = BridgeClient(session, "http://127.0.0.1:18081", TOKEN)
+        client.status = AsyncMock(return_value={"capabilities": {}, "epoch": str(uuid4()), "revision": 0})
+        client._request = AsyncMock()
+        with pytest.raises(BridgeIncompatible, match="does not support"):
+            await client.show(str(uuid4()), "TEST", "", 30, headline="HOME")
+        client._request.assert_not_awaited()
+
+
+@pytest.mark.parametrize("headline", ["", " ", "A" * 15, "ß", "bad!", 1])
+async def test_custom_heading_invalid_input_never_requests(headline):
+    from unittest.mock import AsyncMock
+
+    async with aiohttp.ClientSession() as session:
+        client = BridgeClient(session, "http://127.0.0.1:18081", TOKEN)
+        client._request = AsyncMock()
+        with pytest.raises(ValueError):
+            await client.show(str(uuid4()), "TEST", "", 30, headline=headline)
+        client._request.assert_not_awaited()
+
+
 @pytest.fixture(autouse=True)
 def loopback_only():
     pytest_socket.enable_socket()
