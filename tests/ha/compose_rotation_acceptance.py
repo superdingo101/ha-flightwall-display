@@ -30,6 +30,12 @@ ENV = {
 }
 
 
+@pytest.fixture
+def hass_storage():
+    """Exercise real durable HA trust and identity, not mocked storage."""
+    return {}
+
+
 def docker(*args, check=True):
     result = subprocess.run(['docker', *map(str, args)], capture_output=True, text=True,
                             env={**os.environ, **ENV},
