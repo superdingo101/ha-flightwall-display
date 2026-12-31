@@ -990,6 +990,34 @@ class ComposePkiTests(unittest.TestCase):
                         self.assertEqual((paths[1] / 'tls/cert.pem').read_bytes(), new_leaf)
                         self.assertFalse((paths[0] / 'rotation-candidate/switch-rollback.json').exists())
 
+    def test_pin_registration_requires_possession_and_refuses_replacement(self):
+        self.run_setup()
+        installation = self.pki / 'installation'
+        identity = stage.strict_json((installation / 'identity.json').read_bytes())
+        key = self.root / 'registration-key'
+        stage.openssl('genpkey', '-algorithm', 'ED25519', '-out', key)
+        public = stage.openssl('pkey', '-in', key, '-pubout', '-outform', 'DER')
+        encode = lambda value: base64.urlsafe_b64encode(value).rstrip(b'=').decode()
+        record = {'version': 1, 'display_id': identity['display_id'],
+                  'active_ca_sha256': pki._certificate_sha256(installation / 'ca.pem'),
+                  'public_key': encode(public[len(pki.ED25519_PUBLIC_DER_PREFIX):])}
+        message = self.root / 'registration-message'
+        sig = self.root / 'registration-signature'
+        stage.write(message, pki.HA_REGISTRATION_DOMAIN + json.dumps(
+            record, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii'), 0o600)
+        stage.openssl('pkeyutl', '-sign', '-rawin', '-inkey', key, '-in', message, '-out', sig)
+        proof = {**record, 'signature': encode(sig.read_bytes())}
+        with pki.locked(self.pki):
+            for altered in ({**proof, 'signature': encode(b'x' * 64)},
+                            {**proof, 'display_id': str(uuid4())},
+                            {**proof, 'active_ca_sha256': 'f' * 64}):
+                with self.assertRaises(ValueError):
+                    pki.pin_ha_identity(self.pki, self.network, altered)
+                self.assertFalse((installation / 'ha-identity.pub').exists())
+            pki.pin_ha_identity(self.pki, self.network, proof)
+            pki.pin_ha_identity(self.pki, self.network, proof)
+            self.assertEqual((installation / 'ha-identity.pub').read_text().strip(), record['public_key'])
+
     def test_ha_proof_requires_pinned_key_fresh_controller_and_exact_challenge(self):
         self.run_setup()
         stage.write(self.state / 'owner-id', b'a' * 32, 0o600)

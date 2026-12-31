@@ -24,6 +24,7 @@ from .const import DOMAIN
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _DOMAIN_SEPARATOR = b"FlightWall HA CA rotation acknowledgment v1\x00"
+_REGISTRATION_DOMAIN = b"FlightWall HA identity registration v1\x00"
 _MAX_CHALLENGE_NS = 60_000_000_000
 _OBSERVED = ("display_id", "bridge_epoch", "roots", "active_ca_sha256", "leaf_sha256")
 _CHALLENGE_KEYS = frozenset({
@@ -191,3 +192,23 @@ class RotationIdentity:
         payload = evidence_bytes(challenge, current_observation(), self._display_id)
         public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         return {"public_key": _b64(public), "signature": _b64(key.sign(payload))}
+
+    async def async_registration(self, active_ca):
+        """Prove possession of the persisted identity for an existing CA enrollment."""
+        if type(active_ca) is not str or _HEX64.fullmatch(active_ca) is None:
+            raise ValueError("Invalid existing CA fingerprint")
+        key = await self._load_key()
+        raw = key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+                                serialization.NoEncryption())
+        expected = {"display_id": self._display_id, "private_key": _b64(raw)}
+        if (self._hass.state is CoreState.stopping or
+                not await self._hass.async_add_executor_job(
+                    _stored_record_matches, self._store.path, self._store.key, expected) or
+                self._hass.state is CoreState.stopping):
+            raise ValueError("HA rotation identity is no longer safely stored")
+        public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        record = {"version": 1, "display_id": self._display_id,
+                  "active_ca_sha256": active_ca, "public_key": _b64(public)}
+        payload = _REGISTRATION_DOMAIN + json.dumps(record, sort_keys=True, separators=(",", ":"),
+                                                      ensure_ascii=True).encode("ascii")
+        return {**record, "signature": _b64(key.sign(payload))}

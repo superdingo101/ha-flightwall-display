@@ -37,6 +37,7 @@ ROTATION_RECEIPT = 'rotation-attestation.json'
 CHALLENGE_NS = 30_000_000_000
 RECEIPT_MAX_AGE_NS = 5_000_000_000
 HA_EVIDENCE_DOMAIN = b'FlightWall HA CA rotation acknowledgment v1\x00'
+HA_REGISTRATION_DOMAIN = b'FlightWall HA identity registration v1\x00'
 ED25519_PUBLIC_DER_PREFIX = bytes.fromhex('302a300506032b6570032100')
 
 
@@ -713,6 +714,51 @@ def _decode_ha_proof_bytes(value, size):
     return data
 
 
+def _verify_ha_signature(public, signature, message):
+    with tempfile.TemporaryDirectory(prefix='flightwall-ha-proof-') as temp:
+        directory = Path(temp)
+        stage.write(directory / 'identity.der', ED25519_PUBLIC_DER_PREFIX + public, 0o600)
+        stage.write(directory / 'signature', signature, 0o600)
+        stage.write(directory / 'message', message, 0o600)
+        try:
+            stage.openssl('pkeyutl', '-verify', '-rawin', '-pubin', '-keyform', 'DER',
+                          '-inkey', directory / 'identity.der', '-sigfile', directory / 'signature',
+                          '-in', directory / 'message')
+        except (subprocess.SubprocessError, OSError):
+            raise ValueError('HA rotation signature verification failed') from None
+
+
+def pin_ha_identity(pki, network, registration):
+    """Pin a proof-of-possession after an authenticated existing enrollment.
+
+    This function does not authenticate transport: callers must establish that
+    registration came over the existing authenticated, CA-verified HA channel.
+    It never replaces an identity. Caller holds the certificate lock.
+    """
+    authority = pki / 'installation'
+    identity = stage.strict_json(file_bytes(authority / 'identity.json', 0o600))
+    stage.require(identity['network'] == network, 'network settings changed')
+    stage.require(type(registration) is dict and set(registration) ==
+                  {'version', 'display_id', 'active_ca_sha256', 'public_key', 'signature'} and
+                  type(registration['version']) is int and registration['version'] == 1 and
+                  registration['display_id'] == identity['display_id'] and
+                  registration['active_ca_sha256'] == _certificate_sha256(authority / 'ca.pem'),
+                  'HA identity registration does not match installation')
+    public = _decode_ha_proof_bytes(registration['public_key'], 32)
+    signature = _decode_ha_proof_bytes(registration['signature'], 64)
+    record = {key: registration[key] for key in
+              ('version', 'display_id', 'active_ca_sha256', 'public_key')}
+    message = HA_REGISTRATION_DOMAIN + json.dumps(record, sort_keys=True, separators=(',', ':'),
+                                                  ensure_ascii=True).encode('ascii')
+    _verify_ha_signature(public, signature, message)
+    pin = authority / 'ha-identity.pub'
+    candidate = pki / 'rotation-candidate'
+    if not (pin.exists() or pin.is_symlink()):
+        stage.require(not (candidate.exists() or candidate.is_symlink()),
+                      'HA identity must be enrolled before rotation starts')
+    atomic_file(pin, (registration['public_key'] + '\n').encode(), 0o600)
+
+
 def _ha_rotation_challenge(pki, bridge, routing, state, network, *, after_switch=False,
                            boot_id=None, now=None):
     """Bind HA's challenge to independently validated controller evidence."""
@@ -776,17 +822,7 @@ def verify_ha_rotation_evidence(pki, bridge, routing, state, network, evidence, 
                   'rotation evidence already consumed')
     message = HA_EVIDENCE_DOMAIN + json.dumps(challenge, sort_keys=True, separators=(',', ':'),
                                              ensure_ascii=True).encode('ascii')
-    with tempfile.TemporaryDirectory(prefix='flightwall-ha-proof-') as temp:
-        directory = Path(temp)
-        stage.write(directory / 'identity.der', ED25519_PUBLIC_DER_PREFIX + public, 0o600)
-        stage.write(directory / 'signature', signature, 0o600)
-        stage.write(directory / 'message', message, 0o600)
-        try:
-            stage.openssl('pkeyutl', '-verify', '-rawin', '-pubin', '-keyform', 'DER',
-                          '-inkey', directory / 'identity.der', '-sigfile', directory / 'signature',
-                          '-in', directory / 'message')
-        except (subprocess.SubprocessError, OSError):
-            raise ValueError('HA rotation signature verification failed') from None
+    _verify_ha_signature(public, signature, message)
     stage.require(not any(path.exists() or path.is_symlink() for path in used) and
                   file_bytes(pin_path, 0o600, limit=128) == pin_bytes and
                   file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096) == request_bytes and

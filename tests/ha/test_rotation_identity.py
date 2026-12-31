@@ -173,6 +173,32 @@ async def test_ha_signature_verifies_in_offline_certificate_service(hass, tmp_pa
             )
 
 
+async def test_registration_pins_only_original_ha_identity(hass, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "deploy"))
+    import compose_pki as pki
+
+    challenge, _ = _fixture()
+    identity = RotationIdentity(hass, uuid4().hex, challenge["display_id"])
+    registration = await identity.async_registration(challenge["active_ca_sha256"])
+    installation = tmp_path / "installation"
+    installation.mkdir(mode=0o700)
+    record = installation / "identity.json"
+    record.write_bytes(pki.json_bytes({"network": {}, "display_id": challenge["display_id"]}))
+    record.chmod(0o600)
+    with patch.object(pki, "ROOT_UID", os.getuid()), \
+         patch.object(pki, "_certificate_sha256", return_value=challenge["active_ca_sha256"]):
+        await hass.async_add_executor_job(pki.pin_ha_identity, tmp_path, {}, registration)
+        await hass.async_add_executor_job(pki.pin_ha_identity, tmp_path, {}, registration)
+        other = RotationIdentity(hass, uuid4().hex, challenge["display_id"])
+        other_registration = await other.async_registration(challenge["active_ca_sha256"])
+        with pytest.raises(ValueError):
+            await hass.async_add_executor_job(pki.pin_ha_identity, tmp_path, {}, other_registration)
+        with pytest.raises(ValueError):
+            await hass.async_add_executor_job(pki.pin_ha_identity, tmp_path, {},
+                                              {**registration, "signature": _b64_for_test(b"x" * 64)})
+    assert (installation / "ha-identity.pub").read_text().strip() == registration["public_key"]
+
+
 def _b64_for_test(value):
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
