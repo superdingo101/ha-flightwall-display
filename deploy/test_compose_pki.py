@@ -1,5 +1,6 @@
 """Exercise real crypto, volume permissions and interrupted transactions."""
 from contextlib import ExitStack
+import base64
 import json
 import os
 from pathlib import Path
@@ -988,6 +989,88 @@ class ComposePkiTests(unittest.TestCase):
                             pki.abort_rotation_leaf_switch(paths[0], paths[1], paths[2], self.network)
                         self.assertEqual((paths[1] / 'tls/cert.pem').read_bytes(), new_leaf)
                         self.assertFalse((paths[0] / 'rotation-candidate/switch-rollback.json').exists())
+
+    def test_ha_proof_requires_pinned_key_fresh_controller_and_exact_challenge(self):
+        self.run_setup()
+        stage.write(self.state / 'owner-id', b'a' * 32, 0o600)
+        boot, now = str(uuid4()), 1_000_000_000
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            request = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot, now=now)
+        context = flightwall_trust.combined_context((self.routing / 'ca.pem').read_bytes())
+        leaf = stage.openssl('x509', '-in', self.bridge / 'tls/cert.pem', '-outform', 'DER')
+        epoch = str(uuid4())
+        status = {'id': request['display_id'], 'epoch': epoch,
+                  'tls': {'reload_ok': True, 'trusted_ca_sha256': request['roots'],
+                          'active_ca_sha256': request['active_ca_sha256']}}
+        with patch.object(attestation, 'ROOT_UID', pki.ROOT_UID):
+            reporter = attestation.RotationAttestor(self.state, request['display_id'], boot_id=boot,
+                                                    clock=lambda: now + 1_000_000_000)
+            reporter.observe(status, context, leaf)
+        challenge = {**request, 'purpose': 'ha_ca_rotation', 'phase': 'before', 'bridge_epoch': epoch}
+        message = pki.HA_EVIDENCE_DOMAIN + json.dumps(challenge, sort_keys=True,
+                     separators=(',', ':'), ensure_ascii=True).encode('ascii')
+        key, text, signature = (self.root / name for name in ('ha-test-key', 'ha-message', 'ha-signature'))
+        stage.openssl('genpkey', '-algorithm', 'ED25519', '-out', key)
+        public_der = stage.openssl('pkey', '-in', key, '-pubout', '-outform', 'DER')
+        self.assertEqual(public_der[:len(pki.ED25519_PUBLIC_DER_PREFIX)], pki.ED25519_PUBLIC_DER_PREFIX)
+        public = base64.urlsafe_b64encode(public_der[len(pki.ED25519_PUBLIC_DER_PREFIX):]).rstrip(b'=').decode()
+        stage.write(text, message, 0o600)
+        stage.openssl('pkeyutl', '-sign', '-rawin', '-inkey', key, '-in', text, '-out', signature)
+        encoded_signature = base64.urlsafe_b64encode(signature.read_bytes()).rstrip(b'=').decode()
+        evidence = {'challenge': challenge, 'public_key': public, 'signature': encoded_signature}
+        pin = self.pki / 'installation/ha-identity.pub'
+        current = now + 1_000_000_001
+        with pki.locked(self.pki):
+            with self.assertRaises(FileNotFoundError):
+                pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence, boot_id=boot, now=current)
+            stage.write(pin, (public + '\n').encode(), 0o600)
+            verified = pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
+                                                       boot_id=boot, now=current)
+            self.assertEqual(verified['nonce'], request['nonce'])
+            for altered in (
+                {**evidence, 'challenge': {**challenge, 'version': True}},
+                {**evidence, 'challenge': {**challenge, 'bridge_epoch': str(uuid4())}},
+                {**evidence, 'challenge': {**challenge, 'phase': 'after'}},
+                {**evidence, 'public_key': base64.urlsafe_b64encode(b'z' * 32).rstrip(b'=').decode()},
+                {**evidence, 'signature': base64.urlsafe_b64encode(b'z' * 64).rstrip(b'=').decode()},
+                {**evidence, 'signature': '!'},
+            ):
+                with self.subTest(altered=altered), self.assertRaises(ValueError):
+                    pki.verify_ha_rotation_evidence(*self.paths, self.network, altered,
+                                                    boot_id=boot, now=current)
+            with self.assertRaises(ValueError):
+                pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
+                                                boot_id=boot, now=now + 7_000_000_000)
+            used = self.pki / 'rotation-candidate' / ('used-ha-' + request['nonce'] + '.json')
+            pki.atomic_file(used, pki.json_bytes({'nonce': request['nonce']}), 0o600)
+            with self.assertRaises(ValueError):
+                pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
+                                                boot_id=boot, now=current)
+            used.unlink()
+            original_openssl = stage.openssl
+            challenge_path = self.state / pki.ROTATION_CHALLENGE
+            original_challenge = challenge_path.read_bytes()
+
+            def mutate_after_verify(*args):
+                result = original_openssl(*args)
+                if args[:2] == ('pkeyutl', '-verify'):
+                    changed = {**request, 'nonce': 'f' * 64}
+                    challenge_path.write_bytes(pki.json_bytes(changed))
+                return result
+
+            with patch.object(stage, 'openssl', side_effect=mutate_after_verify):
+                with self.assertRaises(ValueError):
+                    pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
+                                                    boot_id=boot, now=current)
+            challenge_path.write_bytes(original_challenge)
+            self.assertEqual(pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
+                                                            boot_id=boot, now=current)['nonce'], request['nonce'])
+            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.atomic_file(used, pki.json_bytes({'nonce': request['nonce']}), 0o600)
+            pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+            self.assertFalse((self.pki / 'rotation-candidate').exists())
 
     def test_controller_proof_is_fresh_bound_and_not_ha_adoption(self):
         self.run_setup()

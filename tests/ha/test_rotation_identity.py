@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -63,6 +65,56 @@ async def test_identity_refuses_silent_write_failure_or_replacement(hass):
         await other.async_sign(foreign, foreign_observed)
     assert await identity._store.async_load() == saved
     assert await RotationIdentity(hass, entry_id, challenge["display_id"]).async_sign(challenge, observed) == proof
+
+
+async def test_corrupt_saved_identity_is_not_replaced(hass):
+    challenge, observed = _fixture()
+    entry_id = uuid4().hex
+    identity = RotationIdentity(hass, entry_id, challenge["display_id"])
+    corrupt = {"display_id": challenge["display_id"], "private_key": "invalid"}
+    await identity._store.async_save(corrupt)
+    with pytest.raises(ValueError, match="Invalid stored"):
+        await identity.async_sign(challenge, observed)
+    assert await identity._store.async_load() == corrupt
+
+
+async def test_ha_signature_verifies_in_offline_certificate_service(hass, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "deploy"))
+    import compose_pki as pki
+
+    challenge, observed = _fixture()
+    identity = RotationIdentity(hass, uuid4().hex, challenge["display_id"])
+    signed = await identity.async_sign(challenge, observed)
+    request = {key: value for key, value in challenge.items()
+               if key not in {"purpose", "phase", "bridge_epoch"}}
+    pki_dir, state_dir = tmp_path / "pki", tmp_path / "state"
+    (pki_dir / "installation").mkdir(parents=True, mode=0o700)
+    state_dir.mkdir(mode=0o700)
+    (pki_dir / "rotation-candidate").mkdir(mode=0o700)
+    request_path = state_dir / pki.ROTATION_CHALLENGE
+    request_path.write_bytes(pki.json_bytes(request))
+    request_path.chmod(0o600)
+    pin = pki_dir / "installation/ha-identity.pub"
+    pin.write_text(signed["public_key"] + "\n")
+    pin.chmod(0o600)
+    controller = {"nonce": challenge["nonce"], "bridge_epoch": challenge["bridge_epoch"],
+                  "issued_monotonic_ns": 101}
+    evidence = {"challenge": challenge, **signed}
+    with patch.object(pki, "ROOT_UID", os.getuid()), \
+            patch.object(pki, "verify_rotation_controller", return_value=controller):
+        result = await hass.async_add_executor_job(
+            pki.verify_ha_rotation_evidence, pki_dir, tmp_path, tmp_path, state_dir, {}, evidence
+        )
+        assert result == controller
+        altered = {**evidence, "signature": _b64_for_test(b"x" * 64)}
+        with pytest.raises(ValueError):
+            await hass.async_add_executor_job(
+                pki.verify_ha_rotation_evidence, pki_dir, tmp_path, tmp_path, state_dir, {}, altered
+            )
+
+
+def _b64_for_test(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
 @pytest.mark.parametrize("change", [

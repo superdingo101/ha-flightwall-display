@@ -7,6 +7,7 @@ by the trusted Docker administrator; never mount them in unrelated services.
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -20,6 +21,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -34,6 +36,8 @@ ROTATION_CHALLENGE = 'rotation-challenge.json'
 ROTATION_RECEIPT = 'rotation-attestation.json'
 CHALLENGE_NS = 30_000_000_000
 RECEIPT_MAX_AGE_NS = 5_000_000_000
+HA_EVIDENCE_DOMAIN = b'FlightWall HA CA rotation acknowledgment v1\x00'
+ED25519_PUBLIC_DER_PREFIX = bytes.fromhex('302a300506032b6570032100')
 
 
 def configuration(env):
@@ -436,7 +440,7 @@ def discard_aborted_rotation(pki, bridge, routing, network):
                        ('cert.pem', 0o444), ('key.pem', 0o600)):
         file_bytes(candidate / name, mode)
     for name in children - required:
-        match = re.fullmatch(r'used-controller-([0-9a-f]{64})\.json', name)
+        match = re.fullmatch(r'used-(?:controller|ha)-([0-9a-f]{64})\.json', name)
         stage.require(match is not None and file_bytes(candidate / name, 0o600) ==
                       json_bytes({'nonce': match.group(1)}), 'unexpected candidate contents')
 
@@ -689,6 +693,71 @@ def verify_rotation_controller(pki, bridge, routing, state, network, *, boot_id=
                   'controller evidence is invalid or stale')
     return {'nonce': request['nonce'], 'bridge_epoch': receipt['bridge_epoch'],
             'issued_monotonic_ns': receipt['issued_monotonic_ns']}
+
+
+def _decode_ha_proof_bytes(value, size):
+    expected_length = (size * 8 + 5) // 6
+    stage.require(type(value) is str and len(value) == expected_length and
+                  re.fullmatch(r'[A-Za-z0-9_-]+', value), 'invalid HA proof encoding')
+    try:
+        data = base64.b64decode(value + '=' * (-len(value) % 4), altchars=b'-_', validate=True)
+    except ValueError:
+        raise ValueError('invalid HA proof encoding') from None
+    stage.require(len(data) == size and
+                  base64.urlsafe_b64encode(data).rstrip(b'=').decode('ascii') == value,
+                  'invalid HA proof encoding')
+    return data
+
+
+def verify_ha_rotation_evidence(pki, bridge, routing, state, network, evidence, *,
+                                after_switch=False, boot_id=None, now=None):
+    """Verify signed HA evidence against a pre-pinned identity and fresh controller proof.
+
+    This internal verifier does not pin a key, consume evidence, or switch a
+    certificate. Its caller must hold the certificate lock. Public-key
+    provisioning and the replay-safe transition gate are separate work.
+    """
+    controller = verify_rotation_controller(pki, bridge, routing, state, network,
+                                            after_switch=after_switch, boot_id=boot_id, now=now)
+    request_bytes = file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096)
+    request = stage.strict_json(request_bytes)
+    stage.require(type(request) is dict and request.get('nonce') == controller['nonce'],
+                  'controller challenge changed')
+    challenge = {
+        **request, 'purpose': 'ha_ca_rotation', 'phase': 'after' if after_switch else 'before',
+        'bridge_epoch': controller['bridge_epoch'],
+    }
+    stage.require(type(evidence) is dict and set(evidence) == {'challenge', 'public_key', 'signature'} and
+                  type(evidence['challenge']) is dict and evidence['challenge'] == challenge and
+                  type(evidence['challenge'].get('version')) is int and
+                  type(evidence['challenge'].get('created_monotonic_ns')) is int and
+                  type(evidence['challenge'].get('expires_monotonic_ns')) is int,
+                  'HA proof does not match current rotation')
+    pinned = file_bytes(pki / 'installation/ha-identity.pub', 0o600, limit=128).decode('ascii').strip()
+    public = _decode_ha_proof_bytes(evidence['public_key'], 32)
+    stage.require(evidence['public_key'] == pinned, 'HA identity does not match pinned enrollment')
+    signature = _decode_ha_proof_bytes(evidence['signature'], 64)
+    used = pki / 'rotation-candidate' / ('used-ha-' + controller['nonce'] + '.json')
+    stage.require(not (used.exists() or used.is_symlink()), 'HA evidence already consumed')
+    message = HA_EVIDENCE_DOMAIN + json.dumps(challenge, sort_keys=True, separators=(',', ':'),
+                                             ensure_ascii=True).encode('ascii')
+    with tempfile.TemporaryDirectory(prefix='flightwall-ha-proof-') as temp:
+        directory = Path(temp)
+        stage.write(directory / 'identity.der', ED25519_PUBLIC_DER_PREFIX + public, 0o600)
+        stage.write(directory / 'signature', signature, 0o600)
+        stage.write(directory / 'message', message, 0o600)
+        try:
+            stage.openssl('pkeyutl', '-verify', '-rawin', '-pubin', '-keyform', 'DER',
+                          '-inkey', directory / 'identity.der', '-sigfile', directory / 'signature',
+                          '-in', directory / 'message')
+        except (subprocess.SubprocessError, OSError):
+            raise ValueError('HA rotation signature verification failed') from None
+    stage.require(file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096) == request_bytes and
+                  verify_rotation_controller(pki, bridge, routing, state, network,
+                      after_switch=after_switch, boot_id=boot_id, now=now) == controller,
+                  'controller evidence changed during HA verification')
+    return {'nonce': controller['nonce'], 'bridge_epoch': controller['bridge_epoch'],
+            'issued_monotonic_ns': controller['issued_monotonic_ns']}
 
 
 def operator_confirmed_rotation_switch(pki, bridge, routing, state, network, *,
