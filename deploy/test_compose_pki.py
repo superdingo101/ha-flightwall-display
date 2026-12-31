@@ -1216,6 +1216,50 @@ class ComposePkiTests(unittest.TestCase):
             self.assertFalse((self.pki / 'rotation-candidate').exists())
         self.run_setup()
 
+    def test_background_discards_incomplete_candidate_after_verified_rollback(self):
+        self.run_setup()
+        stage.write(self.state / 'owner-id', b'a' * 32, 0o600)
+        pin = base64.urlsafe_b64encode(b'x' * 32).rstrip(b'=') + b'\n'
+        stage.write(self.pki / 'installation/ha-identity.pub', pin, 0o600)
+        mailbox = self.root / 'exchange'
+        mailbox.mkdir(mode=0o700)
+        pki.initialize_rotation_exchange(mailbox)
+        old_ca = (self.bridge / 'ca.pem').read_bytes()
+        old_leaf = (self.bridge / 'tls/cert.pem').read_bytes()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            pki.stage_rotation_leaf(self.pki, self.bridge, self.routing, self.network)
+            (self.pki / 'rotation-candidate/ca.key').unlink()
+            self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
+                                               boot_id=str(uuid4()), now=100), 'candidate_discarded')
+            self.assertFalse((self.pki / 'rotation-candidate').exists())
+            self.assertFalse((self.bridge / '.rotation-leaf').exists())
+            self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old_ca)
+            self.assertEqual((self.routing / 'ca.pem').read_bytes(), old_ca)
+            self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
+
+    def test_background_preserves_unexpected_candidate_after_rollback(self):
+        self.run_setup()
+        stage.write(self.state / 'owner-id', b'a' * 32, 0o600)
+        pin = base64.urlsafe_b64encode(b'x' * 32).rstrip(b'=') + b'\n'
+        stage.write(self.pki / 'installation/ha-identity.pub', pin, 0o600)
+        mailbox = self.root / 'exchange'
+        mailbox.mkdir(mode=0o700)
+        pki.initialize_rotation_exchange(mailbox)
+        old_ca = (self.bridge / 'ca.pem').read_bytes()
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            candidate = self.pki / 'rotation-candidate'
+            (candidate / 'ca.key').unlink()
+            (candidate / 'unexpected').write_text('preserve')
+            with self.assertRaises(ValueError):
+                pki.rotation_tick(*self.paths, mailbox, self.network, boot_id=str(uuid4()), now=100)
+            self.assertEqual((candidate / 'unexpected').read_text(), 'preserve')
+            self.assertEqual((self.bridge / 'ca.pem').read_bytes(), old_ca)
+            self.assertEqual((self.routing / 'ca.pem').read_bytes(), old_ca)
+
     def test_background_rotation_starts_when_due_and_waits_for_offline_clients(self):
         self.run_setup()
         stage.write(self.state / 'owner-id', b'a' * 32, 0o600)

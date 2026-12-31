@@ -434,13 +434,16 @@ def discard_aborted_rotation(pki, bridge, routing, network):
                 network['control'])
     stage.require(all(file_bytes(path / 'ca.pem', 0o444) == old
                       for path in (bridge, routing)), 'old trust must be active')
-    required = {'binding.json', 'ca.pem', 'ca.key', 'cert.pem', 'key.pem'}
+    required = {'binding.json', 'ca.pem'}
+    optional = {'ca.key': 0o600, 'cert.pem': 0o444, 'key.pem': 0o600}
     children = {child.name for child in candidate.iterdir()}
     stage.require(required <= children, 'incomplete candidate cannot be discarded')
-    for name, mode in (('binding.json', 0o600), ('ca.pem', 0o444), ('ca.key', 0o600),
-                       ('cert.pem', 0o444), ('key.pem', 0o600)):
+    for name, mode in (('binding.json', 0o600), ('ca.pem', 0o444)):
         file_bytes(candidate / name, mode)
-    for name in children - required:
+    for name, mode in optional.items():
+        if name in children:
+            file_bytes(candidate / name, mode)
+    for name in children - required - optional.keys():
         match = re.fullmatch(r'used-(?:controller|ha)-([0-9a-f]{64})\.json', name)
         stage.require(match is not None and file_bytes(candidate / name, 0o600) ==
                       json_bytes({'nonce': match.group(1)}), 'unexpected candidate contents')
@@ -458,8 +461,9 @@ def discard_aborted_rotation(pki, bridge, routing, network):
                       (ROOT_UID, ROOT_UID) and stat.S_IMODE(info.st_mode) == 0o755 and
                       {child.name for child in generation.iterdir()} == {'cert.pem', 'key.pem'},
                       'unsafe staged generation')
-        stage.require(file_bytes(generation / 'cert.pem', 0o444) ==
-                      file_bytes(candidate / 'cert.pem', 0o444), 'staged leaf differs')
+        staged_cert = file_bytes(generation / 'cert.pem', 0o444)
+        if 'cert.pem' in children:
+            stage.require(staged_cert == file_bytes(candidate / 'cert.pem', 0o444), 'staged leaf differs')
         file_bytes(generation / 'key.pem', 0o600, stage.BRIDGE_UID)
         verify_pair(generation / 'cert.pem', generation / 'key.pem', candidate / 'ca.pem',
                     network['control'], check_time=False)
@@ -1057,10 +1061,12 @@ def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=Non
     switching = candidate / 'switch.json'
     if switch_rollback.exists() or switch_rollback.is_symlink():
         abort_rotation_leaf_switch(pki, bridge, routing, network)
+        discard_aborted_rotation(pki, bridge, routing, network)
         clear_ha_challenge(bridge)
         return 'rollback_completed'
     if rollback.exists() or rollback.is_symlink():
         abort_rotation_overlap(pki, bridge, routing, network)
+        discard_aborted_rotation(pki, bridge, routing, network)
         clear_ha_challenge(bridge)
         return 'rollback_completed'
     if switching.exists() or switching.is_symlink():
@@ -1070,6 +1076,7 @@ def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=Non
                 resume_rotation_leaf_switch(pki, bridge, routing, network)
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
             abort_rotation_leaf_switch(pki, bridge, routing, network)
+            discard_aborted_rotation(pki, bridge, routing, network)
             clear_ha_challenge(bridge)
             return 'rollback_completed'
     pin = pki / 'installation/ha-identity.pub'
@@ -1088,7 +1095,15 @@ def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=Non
         prepare_rotation(pki, bridge, routing, network)
     after_switch = switching.exists() or switching.is_symlink()
     if not after_switch:
-        install_rotation_overlap(pki, bridge, routing, network)
+        try:
+            install_rotation_overlap(pki, bridge, routing, network)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            overlap = candidate / 'overlap.json'
+            if overlap.exists() or overlap.is_symlink():
+                abort_rotation_overlap(pki, bridge, routing, network)
+            discard_aborted_rotation(pki, bridge, routing, network)
+            clear_ha_challenge(bridge)
+            return 'candidate_discarded'
     issue_rotation_challenge(pki, bridge, routing, state, network, boot_id=boot_id, now=now,
                              after_switch=after_switch)
     try:
