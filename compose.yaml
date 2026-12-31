@@ -18,6 +18,7 @@ services:
       FLIGHTWALL_DEVICE_PORT: ${FLIGHTWALL_DEVICE_PORT:-18080}
       FLIGHTWALL_CONTROL_PORT: ${FLIGHTWALL_CONTROL_PORT:-18081}
       FLIGHTWALL_LABEL: ${FLIGHTWALL_LABEL:-FlightWall}
+      FLIGHTWALL_ROTATION_EXCHANGE: "1"
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,mode=0700
     volumes:
@@ -25,6 +26,7 @@ services:
       - bridge-config:/bridge
       - routing-config:/routing
       - routing-state:/state
+      - rotation-exchange:/exchange
     healthcheck:
       test: ["CMD", "python", "-m", "compose_pki", "--health"]
       interval: 5s
@@ -45,11 +47,14 @@ services:
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
     stop_grace_period: 20s
+    environment:
+      FLIGHTWALL_ROTATION_EXCHANGE: "1"
     depends_on:
       certificates:
         condition: service_healthy
     volumes:
       - bridge-config:/config:ro
+      - rotation-exchange:/exchange
     logging: *logs
   routing:
     image: ghcr.io/superdingo101/flightwall-routing:${FLIGHTWALL_VERSION:?Set a reviewed release version}
@@ -76,3 +81,5 @@ volumes:
   bridge-config:
   routing-config:
   routing-state:
+  rotation-exchange:
+

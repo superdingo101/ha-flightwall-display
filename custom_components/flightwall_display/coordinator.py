@@ -2,6 +2,7 @@
 from datetime import timedelta
 import hashlib
 import logging
+import ssl
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CoreState, HomeAssistant
@@ -97,6 +98,39 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         evidence = await self._rotation_identity.async_sign(challenge, current)
         await self.client.rotation_submit(self.display_id, "acknowledgment", {"challenge": challenge, **evidence})
 
+    async def _adopt_retired_ca(self, status):
+        """Persist the new single root only after it authenticates the bridge."""
+        tls = status.get("tls") or {}
+        roots = tls.get("trusted_ca_sha256")
+        if (self._rotation_base is None or self.trusted_ca_sha256 is None or
+                len(self.trusted_ca_sha256) != 2 or type(roots) is not list or len(roots) != 1 or
+                roots[0] == self._rotation_base or roots[0] not in self.trusted_ca_sha256 or
+                tls.get("reload_ok") is not True or tls.get("active_ca_sha256") != roots[0] or
+                not tls.get("leaf_sha256")):
+            return
+        snapshot = dict(self._entry.data)
+        context = await self.hass.async_add_executor_job(
+            single_ca_context, snapshot[CONF_ENDPOINT], self._current_ca, roots[0])
+        peer = await self.client.verified_peer_leaf_sha256(context)
+        if peer != tls["leaf_sha256"]:
+            return
+        client = BridgeClient(async_get_clientsession(self.hass), snapshot[CONF_ENDPOINT],
+                              snapshot[CONF_TOKEN], context)
+        fresh = await client.status(self.display_id)
+        fresh_tls = fresh.get("tls") or {}
+        if (fresh.get("epoch") != status.get("epoch") or
+                any(fresh_tls.get(key) != tls.get(key) for key in
+                    ("reload_ok", "trusted_ca_sha256", "active_ca_sha256", "leaf_sha256")) or
+                self._entry.data != snapshot or self.hass.state is CoreState.stopping):
+            return
+        new_pem = ssl.DER_cert_to_PEM_cert(context.get_ca_certs(binary_form=True)[0])
+        self.hass.config_entries.async_update_entry(
+            self._entry, data={**snapshot, CONF_CA_CERTIFICATE: new_pem})
+        self.client = client
+        self.trusted_ca_sha256 = roots
+        self._current_ca = new_pem
+        self._rotation_base = None
+
     async def _adopt_rotation_offer(self, status):
         """Persist an additive overlap before using it; never change entry credentials."""
         tls = status.get("tls") or {}
@@ -173,6 +207,7 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
             try:
                 await self._register_rotation_identity(status)
                 await self._adopt_rotation_offer(status)
+                await self._adopt_retired_ca(status)
             except (BridgeError, HomeAssistantError, OSError, ValueError):
                 _LOGGER.warning("FlightWall CA overlap could not be adopted; retaining current trust")
             verified_leaf = None

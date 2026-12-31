@@ -15,7 +15,7 @@ CHALLENGE = 'rotation-challenge.json'
 RECEIPT = 'rotation-attestation.json'
 MAX_BYTES = 4096
 MAX_CHALLENGE_NS = 60_000_000_000
-REFRESH_NS = 2_000_000_000
+REFRESH_NS = 5_000_000_000
 _HEX64 = re.compile(r'[0-9a-f]{64}')
 _HEX32 = re.compile(r'[0-9a-f]{32}')
 

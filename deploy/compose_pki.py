@@ -35,7 +35,7 @@ ROOT_UID = 0
 ROTATION_CHALLENGE = 'rotation-challenge.json'
 ROTATION_RECEIPT = 'rotation-attestation.json'
 CHALLENGE_NS = 30_000_000_000
-RECEIPT_MAX_AGE_NS = 5_000_000_000
+RECEIPT_MAX_AGE_NS = 15_000_000_000
 HA_EVIDENCE_DOMAIN = b'FlightWall HA CA rotation acknowledgment v1\x00'
 HA_REGISTRATION_DOMAIN = b'FlightWall HA identity registration v1\x00'
 ED25519_PUBLIC_DER_PREFIX = bytes.fromhex('302a300506032b6570032100')
@@ -791,6 +791,14 @@ def publish_ha_challenge(bridge, challenge):
     certs.fsync_directory(bridge)
 
 
+def clear_ha_challenge(bridge):
+    target = bridge / 'rotation-challenge.json'
+    if target.exists() or target.is_symlink():
+        file_bytes(target, 0o444, limit=4096)
+        target.unlink()
+        certs.fsync_directory(bridge)
+
+
 def _verify_ha_signature(public, signature, message):
     with tempfile.TemporaryDirectory(prefix='flightwall-ha-proof-') as temp:
         directory = Path(temp)
@@ -911,15 +919,11 @@ def verify_ha_rotation_evidence(pki, bridge, routing, state, network, evidence, 
             'issued_monotonic_ns': controller['issued_monotonic_ns']}
 
 
-def acknowledged_rotation_switch(pki, bridge, routing, state, network, evidence, *,
-                                 boot_id=None, now=None):
-    """Consume a fresh HA acknowledgment before journaling a leaf switch.
-
-    The caller holds the certificate lock. An interrupted consumption requires
-    a fresh challenge; a journaled switch is recovered by reconcile.
-    """
+def consume_ha_rotation_evidence(pki, bridge, routing, state, network, evidence, *,
+                                 after_switch=False, boot_id=None, now=None):
+    """Consume both proofs durably; an interruption requires a fresh challenge."""
     verified = verify_ha_rotation_evidence(pki, bridge, routing, state, network,
-                                           evidence, boot_id=boot_id, now=now)
+                                           evidence, after_switch=after_switch, boot_id=boot_id, now=now)
     candidate = pki / 'rotation-candidate'
     request_path = state / ROTATION_CHALLENGE
     request_bytes = file_bytes(request_path, 0o600, limit=4096)
@@ -937,9 +941,97 @@ def acknowledged_rotation_switch(pki, bridge, routing, state, network, evidence,
     stage.require(file_bytes(request_path, 0o600, limit=4096) == request_bytes and
                   file_bytes(pin_path, 0o600, limit=128) == pin_bytes and
                   verify_rotation_controller(pki, bridge, routing, state, network,
-                                             boot_id=boot_id, now=now) == verified,
+                      after_switch=after_switch, boot_id=boot_id, now=now) == verified,
                   'rotation evidence changed before switch')
+    return verified
+
+
+def acknowledged_rotation_switch(pki, bridge, routing, state, network, evidence, *,
+                                 boot_id=None, now=None):
+    """Consume a fresh HA acknowledgment before journaling a leaf switch."""
+    consume_ha_rotation_evidence(pki, bridge, routing, state, network, evidence,
+                                boot_id=boot_id, now=now)
     return switch_rotation_leaf(pki, bridge, routing, network)
+
+
+def prepare_rotation_retirement(pki, bridge, routing, network):
+    """Stage the next authority without modifying the active one."""
+    old, new, active, _, old_leaf, _ = _rotation_leaf_switch_state(pki, bridge, routing, network)
+    stage.require(active != old_leaf, 'replacement leaf is not active')
+    authority, candidate = pki / 'installation', pki / 'rotation-candidate'
+    next_authority = pki / 'retirement-next'
+    if not (next_authority.exists() or next_authority.is_symlink()):
+        next_authority.mkdir(mode=0o700)
+        certs.fsync_directory(pki)
+    info = next_authority.lstat()
+    stage.require(stat.S_ISDIR(info.st_mode) and (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                  stat.S_IMODE(info.st_mode) == 0o700, 'unsafe retirement authority')
+    for name, source, mode in (('identity.json', authority / 'identity.json', 0o600),
+                               ('ha-identity.pub', authority / 'ha-identity.pub', 0o600),
+                               ('ca.pem', candidate / 'ca.pem', 0o444),
+                               ('ca.key', candidate / 'ca.key', 0o600)):
+        atomic_file(next_authority / name, file_bytes(source, mode), mode)
+    verify_pair(next_authority / 'ca.pem', next_authority / 'ca.key', next_authority / 'ca.pem')
+    verify_pair(active / 'cert.pem', active / 'key.pem', next_authority / 'ca.pem', network['control'])
+    return {'version': 1, 'old_ca': hashlib.sha256(old).hexdigest(),
+            'new_ca': hashlib.sha256(new).hexdigest()}
+
+
+def resume_rotation_retirement(pki, bridge, routing, network):
+    """Complete a journaled CA promotion and remove old trust and keys."""
+    journal, authority, previous = (pki / 'retirement.json', pki / 'installation',
+                                    pki / 'retirement-next')
+    record = stage.strict_json(file_bytes(journal, 0o600, limit=1024))
+    stage.require(type(record) is dict and set(record) == {'version', 'old_ca', 'new_ca'} and
+                  type(record['version']) is int and record['version'] == 1 and
+                  all(type(record[k]) is str and re.fullmatch(r'[0-9a-f]{64}', record[k])
+                      for k in ('old_ca', 'new_ca')) and record['old_ca'] != record['new_ca'],
+                  'invalid retirement journal')
+    active_ca = file_bytes(authority / 'ca.pem', 0o444)
+    active_hash = hashlib.sha256(active_ca).hexdigest()
+    stage.require(active_hash in (record['old_ca'], record['new_ca']), 'unexpected active authority')
+    if active_hash == record['old_ca']:
+        new = file_bytes(previous / 'ca.pem', 0o444)
+        stage.require(hashlib.sha256(new).hexdigest() == record['new_ca'] and
+                      file_bytes(previous / 'identity.json', 0o600) == file_bytes(authority / 'identity.json', 0o600) and
+                      file_bytes(previous / 'ha-identity.pub', 0o600) == file_bytes(authority / 'ha-identity.pub', 0o600),
+                      'retirement authority differs')
+        verify_pair(previous / 'ca.pem', previous / 'ca.key', previous / 'ca.pem')
+        verify_pair(bridge / 'tls/cert.pem', bridge / 'tls/key.pem', previous / 'ca.pem', network['control'])
+        certs.exchange(authority, previous)
+        certs.fsync_directory(pki)
+        active_ca = new
+    stage.require(hashlib.sha256(active_ca).hexdigest() == record['new_ca'], 'new authority not active')
+    verify_pair(authority / 'ca.pem', authority / 'ca.key', authority / 'ca.pem')
+    verify_pair(bridge / 'tls/cert.pem', bridge / 'tls/key.pem', authority / 'ca.pem', network['control'])
+    file_bytes(authority / 'identity.json', 0o600)
+    file_bytes(authority / 'ha-identity.pub', 0o600)
+    if previous.exists() or previous.is_symlink():
+        old = file_bytes(previous / 'ca.pem', 0o444)
+        stage.require(hashlib.sha256(old).hexdigest() == record['old_ca'] and
+                      file_bytes(previous / 'identity.json', 0o600) == file_bytes(authority / 'identity.json', 0o600) and
+                      file_bytes(previous / 'ha-identity.pub', 0o600) == file_bytes(authority / 'ha-identity.pub', 0o600),
+                      'previous authority differs')
+        for path in (bridge, routing):
+            _replace_overlap(path / 'ca.pem', old + active_ca, active_ca)
+    else:
+        stage.require(all(file_bytes(path / 'ca.pem', 0o444) == active_ca for path in (bridge, routing)),
+                      'retirement trust copies incomplete')
+    for path in (pki / 'rotation-candidate', bridge / '.rotation-leaf', previous):
+        remove_pending(path)
+    journal.unlink()
+    certs.fsync_directory(pki)
+    return active_ca
+
+
+def acknowledged_rotation_retirement(pki, bridge, routing, state, network, evidence, *,
+                                     boot_id=None, now=None):
+    """Require new-leaf adoption before journaling authority promotion."""
+    record = prepare_rotation_retirement(pki, bridge, routing, network)
+    consume_ha_rotation_evidence(pki, bridge, routing, state, network, evidence,
+                                after_switch=True, boot_id=boot_id, now=now)
+    atomic_file(pki / 'retirement.json', json_bytes(record), 0o600)
+    return resume_rotation_retirement(pki, bridge, routing, network)
 
 
 def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=None, now=None):
@@ -948,6 +1040,11 @@ def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=Non
     An unavailable HA or controller is expected and preserves current trust.
     This primitive is not yet scheduled by the certificate service.
     """
+    journal = pki / 'retirement.json'
+    if journal.exists() or journal.is_symlink():
+        resume_rotation_retirement(pki, bridge, routing, network)
+        clear_ha_challenge(bridge)
+        return 'retired'
     pin = pki / 'installation/ha-identity.pub'
     if not (pin.exists() or pin.is_symlink()):
         registration = read_rotation_message(exchange, 'registration')
@@ -957,24 +1054,31 @@ def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=Non
     candidate = pki / 'rotation-candidate'
     if not (candidate.exists() or candidate.is_symlink()):
         if certs.valid_for(pki / 'installation/ca.pem', 400 * certs.DAY):
+            clear_ha_challenge(bridge)
             return 'idle'
         prepare_rotation(pki, bridge, routing, network)
     switching = candidate / 'switch.json'
-    if switching.exists() or switching.is_symlink():
-        return 'awaiting_retirement'
-    install_rotation_overlap(pki, bridge, routing, network)
-    issue_rotation_challenge(pki, bridge, routing, state, network, boot_id=boot_id, now=now)
+    after_switch = switching.exists() or switching.is_symlink()
+    if not after_switch:
+        install_rotation_overlap(pki, bridge, routing, network)
+    issue_rotation_challenge(pki, bridge, routing, state, network, boot_id=boot_id, now=now,
+                             after_switch=after_switch)
     try:
         challenge = ha_rotation_challenge(pki, bridge, routing, state, network,
-                                          boot_id=boot_id, now=now)
+                                          boot_id=boot_id, now=now, after_switch=after_switch)
     except (FileNotFoundError, ValueError):
         return 'awaiting_controller'
     publish_ha_challenge(bridge, challenge)
     evidence = read_rotation_message(exchange, 'acknowledgment')
     if evidence is None or evidence.get('challenge') != challenge:
         return 'awaiting_home_assistant'
+    if after_switch:
+        acknowledged_rotation_retirement(pki, bridge, routing, state, network, evidence,
+                                         boot_id=boot_id, now=now)
+        clear_ha_challenge(bridge)
+        return 'retired'
     acknowledged_rotation_switch(pki, bridge, routing, state, network, evidence,
-                                 boot_id=boot_id, now=now)
+                                  boot_id=boot_id, now=now)
     return 'switched'
 
 
@@ -1174,6 +1278,9 @@ def reconcile(pki, bridge, routing, state, network, label, *, source=None, force
     for path, mode in ((pki, 0o700), (bridge, 0o755), (routing, 0o700), (state, 0o700)):
         directory(path, mode)
     with locked(pki):
+        retirement = pki / 'retirement.json'
+        if retirement.exists() or retirement.is_symlink():
+            resume_rotation_retirement(pki, bridge, routing, network)
         authority = create_authority(pki, bridge, routing, state, network, label, source)
         identity = stage.strict_json(file_bytes(authority / 'identity.json', 0o600))
         stage.require(identity['network'] == network,
@@ -1281,11 +1388,15 @@ def main(argv=None):
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     os.umask(0o077)
+    exchange_enabled = os.environ.get('FLIGHTWALL_ROTATION_EXCHANGE') == '1'
+    exchange = Path('/exchange')
     if not args.once:
         READY.unlink(missing_ok=True)
     while not stop.is_set():
         try:
             stage.require(os.geteuid() == 0, 'certificate manager requires root')
+            if exchange_enabled:
+                initialize_rotation_exchange(exchange)
             reconcile(*(Path('/' + name) for name in ('pki', 'bridge', 'routing', 'state')),
                       configuration(os.environ), os.environ.get('FLIGHTWALL_LABEL', 'FlightWall'),
                       source=args.import_staged, force=args.force_renew)
@@ -1298,8 +1409,29 @@ def main(argv=None):
         if args.once:
             return 0
         READY.touch(mode=0o600)
-        if stop.wait(CHECK_INTERVAL):
-            break
+        if not exchange_enabled:
+            if stop.wait(CHECK_INTERVAL):
+                break
+            continue
+        next_reconcile = time.monotonic() + CHECK_INTERVAL
+        delay = 0
+        previous_state = None
+        while not stop.wait(delay) and time.monotonic() < next_reconcile:
+            try:
+                with locked(Path('/pki')):
+                    state = rotation_tick(*(Path('/' + name) for name in
+                                            ('pki', 'bridge', 'routing', 'state')),
+                                          exchange, configuration(os.environ))
+                if state != previous_state:
+                    print('Certificate rotation: ' + state.replace('_', ' '), flush=True)
+                    previous_state = state
+                delay = 300 if state == 'idle' else 5 if state == 'awaiting_registration' else 2
+            except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+                if previous_state != 'deferred':
+                    print('Certificate rotation deferred; existing trust retained.', file=sys.stderr, flush=True)
+                    previous_state = 'deferred'
+                delay = 10
+            delay = min(delay, max(0, next_reconcile - time.monotonic()))
     return 0
 
 

@@ -290,7 +290,7 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
     cert, key, ca = _certificates(tmp_path)
     replacement = tmp_path / "replacement"
     replacement.mkdir()
-    _, _, next_ca = _certificates(replacement)
+    next_cert, next_key, next_ca = _certificates(replacement)
     old, new = ca.read_text(), next_ca.read_text()
     roots = sorted(hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
                    for pem in (old, new))
@@ -302,6 +302,10 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
     offered = [new]  # Never accept a replacement that removes the current CA.
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
+    next_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    next_context.load_cert_chain(next_cert, next_key)
+    active_context = [context]
+    context.set_servername_callback(lambda sock, _name, _initial: setattr(sock, "context", active_context[0]))
     enrollment = Enrollment(str(uuid4()), "TLS HA rotation", "127.0.0.1", TOKEN)
     state = DisplayState()
     restart_on_offer = [False]
@@ -387,6 +391,26 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
         await hass.async_block_till_done()
         assert entry.state == ConfigEntryState.LOADED
         assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        # Re-adopt an overlap, then prove the new CA alone before retiring it.
+        tls.update(trusted_ca_sha256=roots, active_ca_sha256=old_fingerprint, leaf_sha256=leaf)
+        offered[0] = old + new
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        new_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(new)).hexdigest()
+        tls.update(trusted_ca_sha256=[new_fingerprint], active_ca_sha256=new_fingerprint,
+                   leaf_sha256=hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_cert.read_text())).hexdigest())
+        # A status claim alone cannot retire the CA while the old leaf is active.
+        await entry.runtime_data.async_refresh()
+        assert entry.runtime_data.trusted_ca_sha256 == roots
+        assert entry.data["ca_certificate"] == old
+        active_context[0] = next_context
+        await entry.runtime_data.async_refresh()
+        await hass.async_block_till_done()
+        assert entry.runtime_data.trusted_ca_sha256 == [new_fingerprint]
+        assert hashlib.sha256(ssl.PEM_cert_to_DER_cert(entry.data["ca_certificate"])).hexdigest() == new_fingerprint
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.runtime_data.trusted_ca_sha256 == [new_fingerprint]
     finally:
         await server.close()
 

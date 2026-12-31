@@ -1098,7 +1098,7 @@ class ComposePkiTests(unittest.TestCase):
                                                     boot_id=boot, now=current)
             with self.assertRaises(ValueError):
                 pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
-                                                boot_id=boot, now=now + 7_000_000_000)
+                                                boot_id=boot, now=now + 17_000_000_000)
             used = self.pki / 'rotation-candidate' / ('used-ha-' + request['nonce'] + '.json')
             pki.atomic_file(used, pki.json_bytes({'nonce': request['nonce']}), 0o600)
             with self.assertRaises(ValueError):
@@ -1175,11 +1175,81 @@ class ComposePkiTests(unittest.TestCase):
             self.assertTrue(used.is_file())
             self.assertTrue(controller_used.is_file())
             self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
-                                               boot_id=boot, now=current), 'awaiting_retirement')
-            pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
-            self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
-            pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
+                                               boot_id=boot, now=current + 1), 'awaiting_controller')
+            new_ca = (self.pki / 'rotation-candidate/ca.pem').read_bytes()
+            new_hash = pki._certificate_sha256(self.pki / 'rotation-candidate/ca.pem')
+            next_time = current + 2
+            reporter.clock = lambda: next_time
+            new_status = {**status, 'tls': {**status['tls'], 'active_ca_sha256': new_hash}}
+            new_leaf = stage.openssl('x509', '-in', self.bridge / 'tls/cert.pem', '-outform', 'DER')
+            with patch.object(attestation, 'ROOT_UID', pki.ROOT_UID):
+                reporter.observe(new_status, context, new_leaf)
+            after = pki.ha_rotation_challenge(*self.paths, self.network, boot_id=boot,
+                                              now=next_time, after_switch=True)
+            text.write_bytes(pki.HA_EVIDENCE_DOMAIN + json.dumps(
+                after, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii'))
+            stage.openssl('pkeyutl', '-sign', '-rawin', '-inkey', key, '-in', text, '-out', signature)
+            exchange.publish('acknowledgment', {'challenge': after, 'public_key': public,
+                                                'signature': base64.urlsafe_b64encode(
+                                                    signature.read_bytes()).rstrip(b'=').decode()})
+            self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
+                                               boot_id=boot, now=next_time), 'retired')
+            self.assertEqual((self.pki / 'installation/ca.pem').read_bytes(), new_ca)
+            self.assertEqual((self.bridge / 'ca.pem').read_bytes(), new_ca)
+            self.assertEqual((self.routing / 'ca.pem').read_bytes(), new_ca)
             self.assertFalse((self.pki / 'rotation-candidate').exists())
+        self.run_setup()
+
+    def test_retirement_recovers_after_interrupted_promotion(self):
+        for failure in ('exchange', 'trust', 'cleanup'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+                for path in paths:
+                    path.mkdir()
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                authority, bridge, routing, state = paths
+                stage.write(authority / 'installation/ha-identity.pub', b'a' * 43 + b'\n', 0o600)
+                with pki.locked(authority):
+                    pki.prepare_rotation(authority, bridge, routing, self.network)
+                    pki.install_rotation_overlap(authority, bridge, routing, self.network)
+                    pki.switch_rotation_leaf(authority, bridge, routing, self.network)
+                    new_ca = (authority / 'rotation-candidate/ca.pem').read_bytes()
+                    record = pki.prepare_rotation_retirement(authority, bridge, routing, self.network)
+                    pki.atomic_file(authority / 'retirement.json', pki.json_bytes(record), 0o600)
+                    if failure == 'exchange':
+                        original = certs.exchange
+
+                        def interrupt(*args):
+                            original(*args)
+                            raise OSError('simulated crash after exchange')
+
+                        target = patch.object(certs, 'exchange', side_effect=interrupt)
+                    elif failure == 'trust':
+                        original = pki._replace_overlap
+
+                        def interrupt(*args):
+                            original(*args)
+                            raise OSError('simulated crash after trust publication')
+
+                        target = patch.object(pki, '_replace_overlap', side_effect=interrupt)
+                    else:
+                        original = pki.remove_pending
+
+                        def interrupt(path):
+                            original(path)
+                            if path.name == 'rotation-candidate':
+                                raise OSError('simulated crash during cleanup')
+
+                        target = patch.object(pki, 'remove_pending', side_effect=interrupt)
+                    with target, self.assertRaises(OSError):
+                        pki.resume_rotation_retirement(authority, bridge, routing, self.network)
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                self.assertEqual((authority / 'installation/ca.pem').read_bytes(), new_ca)
+                self.assertEqual((bridge / 'ca.pem').read_bytes(), new_ca)
+                self.assertEqual((routing / 'ca.pem').read_bytes(), new_ca)
+                self.assertFalse((authority / 'retirement.json').exists())
+                self.assertFalse((authority / 'rotation-candidate').exists())
 
     def test_controller_proof_is_fresh_bound_and_not_ha_adoption(self):
         self.run_setup()
@@ -1241,9 +1311,9 @@ class ComposePkiTests(unittest.TestCase):
                 receipt_path.write_bytes(original_receipt)
                 with self.assertRaises(ValueError):
                     pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
-                                                   now=now + 7_000_000_000)
+                                                   now=now + 17_000_000_000)
                 replacement = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
-                                                           now=now + 7_000_000_000)
+                                                           now=now + 17_000_000_000)
                 self.assertNotEqual(replacement['nonce'], request['nonce'])
                 with self.assertRaises(ValueError):
                     pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
