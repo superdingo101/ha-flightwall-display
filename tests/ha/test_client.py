@@ -247,6 +247,7 @@ async def test_rotation_offer_uses_existing_verified_connection(tmp_path):
         await server.close()
 
 
+@pytest.mark.parametrize("hass_storage", [{}])
 async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, tmp_path):
     from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
     from homeassistant.data_entry_flow import FlowResultType
@@ -302,6 +303,16 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
         with patch.object(entry.runtime_data._rotation_store, "async_save", return_value=None):
             await entry.runtime_data.async_refresh()
         assert entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
+        cached = {}
+
+        async def cache_without_writing(record):
+            cached.update(record)
+
+        # A cached readback must not conceal a failed durable write.
+        with patch.object(entry.runtime_data._rotation_store, "async_save", side_effect=cache_without_writing), \
+             patch.object(entry.runtime_data._rotation_store, "async_load", side_effect=lambda: cached):
+            await entry.runtime_data.async_refresh()
+        assert cached and entry.runtime_data.trusted_ca_sha256 == [old_fingerprint]
         with patch.object(entry.runtime_data._rotation_store, "_async_write_data",
                           side_effect=WriteError("simulated storage failure")):
             await entry.runtime_data.async_refresh()

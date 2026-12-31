@@ -56,17 +56,17 @@ def _decode_key(value):
     return raw
 
 
-def _stored_identity_matches(path, store_key, expected):
-    """Read the private HA storage file directly, bypassing HA's cache."""
+def _stored_record_matches(path, store_key, expected):
+    """Read a private HA storage record directly, bypassing HA's cache."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
             before = os.fstat(fd)
             if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid() or
                     before.st_nlink != 1 or stat.S_IMODE(before.st_mode) & 0o077 or
-                    not 0 < before.st_size <= 4096):
+                    not 0 < before.st_size <= 32768):
                 return False
-            raw = os.read(fd, 4097)
+            raw = os.read(fd, 32769)
             after = os.fstat(fd)
             if (len(raw) != before.st_size or
                     (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
@@ -157,7 +157,7 @@ class RotationIdentity:
                 await self._store.async_save(saved)
                 if (self._hass.state is CoreState.stopping or
                         not await self._hass.async_add_executor_job(
-                            _stored_identity_matches, self._store.path, self._store.key, saved)):
+                            _stored_record_matches, self._store.path, self._store.key, saved)):
                     raise ValueError("HA rotation identity was not saved")
             if (type(saved) is not dict or set(saved) != {"display_id", "private_key"} or
                     saved["display_id"] != self._display_id):
@@ -184,7 +184,7 @@ class RotationIdentity:
         expected = {"display_id": self._display_id, "private_key": _b64(raw)}
         if (self._hass.state is CoreState.stopping or
                 not await self._hass.async_add_executor_job(
-                    _stored_identity_matches, self._store.path, self._store.key, expected)):
+                    _stored_record_matches, self._store.path, self._store.key, expected)):
             raise ValueError("HA rotation identity is no longer safely stored")
         if self._hass.state is CoreState.stopping:
             raise ValueError("HA is stopping")

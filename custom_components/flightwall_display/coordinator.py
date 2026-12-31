@@ -15,6 +15,7 @@ from .client import (
     replacement_rotation_context, single_ca_context,
 )
 from .const import CONF_CA_CERTIFICATE, CONF_DISPLAY_ID, CONF_ENDPOINT, CONF_TOKEN, DOMAIN
+from .rotation_identity import _stored_record_matches
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -100,7 +101,8 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
             "base_ca": base, "ca_certificate": offer,
         }
         await self._rotation_store.async_save(record)
-        if self.hass.state is CoreState.stopping or await self._rotation_store.async_load() != record:
+        if (self.hass.state is CoreState.stopping or not await self.hass.async_add_executor_job(
+                _stored_record_matches, self._rotation_store.path, self._rotation_store.key, record)):
             raise ValueError("rotation trust was not saved")
         if self.hass.state is CoreState.stopping or self._entry.data != snapshot:
             return
