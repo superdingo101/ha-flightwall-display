@@ -1090,8 +1090,37 @@ class ComposePkiTests(unittest.TestCase):
             pin.write_bytes(original_pin)
             self.assertEqual(pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
                                                             boot_id=boot, now=current)['nonce'], request['nonce'])
-            pki.abort_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
-            pki.atomic_file(used, pki.json_bytes({'nonce': request['nonce']}), 0o600)
+            verify_ha = pki.verify_ha_rotation_evidence
+
+            def change_pin_after_evidence(*args, **kwargs):
+                result = verify_ha(*args, **kwargs)
+                pin.write_text(base64.urlsafe_b64encode(b'z' * 32).rstrip(b'=').decode() + '\n')
+                return result
+
+            with patch.object(pki, 'verify_ha_rotation_evidence', side_effect=change_pin_after_evidence):
+                with self.assertRaises(ValueError):
+                    pki.acknowledged_rotation_switch(*self.paths, self.network, evidence,
+                                                     boot_id=boot, now=current)
+            self.assertFalse(used.exists())
+            self.assertFalse(controller_used.exists())
+            pin.write_bytes(original_pin)
+            with patch.object(pki, 'switch_rotation_leaf', return_value=b'switched') as switch:
+                self.assertEqual(pki.acknowledged_rotation_switch(*self.paths, self.network, evidence,
+                                                                 boot_id=boot, now=current), b'switched')
+                switch.assert_called_once()
+                with self.assertRaises(ValueError):
+                    pki.acknowledged_rotation_switch(*self.paths, self.network, evidence,
+                                                     boot_id=boot, now=current)
+            used.unlink()
+            controller_used.unlink()
+            old_leaf = (self.bridge / 'tls/cert.pem').read_bytes()
+            pki.acknowledged_rotation_switch(*self.paths, self.network, evidence,
+                                             boot_id=boot, now=current)
+            self.assertNotEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
+            self.assertTrue(used.is_file())
+            self.assertTrue(controller_used.is_file())
+            pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
+            self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
             pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
             self.assertFalse((self.pki / 'rotation-candidate').exists())
 

@@ -797,6 +797,37 @@ def verify_ha_rotation_evidence(pki, bridge, routing, state, network, evidence, 
             'issued_monotonic_ns': controller['issued_monotonic_ns']}
 
 
+def acknowledged_rotation_switch(pki, bridge, routing, state, network, evidence, *,
+                                 boot_id=None, now=None):
+    """Consume a fresh HA acknowledgment before journaling a leaf switch.
+
+    The caller holds the certificate lock. An interrupted consumption requires
+    a fresh challenge; a journaled switch is recovered by reconcile.
+    """
+    verified = verify_ha_rotation_evidence(pki, bridge, routing, state, network,
+                                           evidence, boot_id=boot_id, now=now)
+    candidate = pki / 'rotation-candidate'
+    request_path = state / ROTATION_CHALLENGE
+    request_bytes = file_bytes(request_path, 0o600, limit=4096)
+    pin_path = pki / 'installation/ha-identity.pub'
+    pin_bytes = file_bytes(pin_path, 0o600, limit=128)
+    signed_request = {key: value for key, value in evidence['challenge'].items()
+                      if key not in ('purpose', 'phase', 'bridge_epoch')}
+    stage.require(stage.strict_json(request_bytes) == signed_request and
+                  pin_bytes.decode('ascii').strip() == evidence['public_key'],
+                  'rotation evidence changed before consumption')
+    for prefix in ('used-ha-', 'used-controller-'):
+        marker = candidate / (prefix + verified['nonce'] + '.json')
+        stage.require(not (marker.exists() or marker.is_symlink()), 'rotation evidence already consumed')
+        atomic_file(marker, json_bytes({'nonce': verified['nonce']}), 0o600)
+    stage.require(file_bytes(request_path, 0o600, limit=4096) == request_bytes and
+                  file_bytes(pin_path, 0o600, limit=128) == pin_bytes and
+                  verify_rotation_controller(pki, bridge, routing, state, network,
+                                             boot_id=boot_id, now=now) == verified,
+                  'rotation evidence changed before switch')
+    return switch_rotation_leaf(pki, bridge, routing, network)
+
+
 def operator_confirmed_rotation_switch(pki, bridge, routing, state, network, *,
                                        ha_confirmed_ca, ha_trust_aligned, boot_id=None, now=None):
     """Internal gate for an operator-observed HA match and fresh controller proof.
