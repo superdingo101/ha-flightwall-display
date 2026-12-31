@@ -619,11 +619,15 @@ def issue_rotation_challenge(pki, bridge, routing, state, network, *, boot_id=No
         if previous['boot_id'] == boot:
             stage.require(current >= previous['created_monotonic_ns'], 'monotonic clock moved backwards')
             if current <= previous['expires_monotonic_ns']:
-                used = pki / 'rotation-candidate' / ('used-controller-' + previous['nonce'] + '.json')
-                if used.exists() or used.is_symlink():
-                    stage.require(file_bytes(used, 0o600) == json_bytes({'nonce': previous['nonce']}),
-                                  'invalid used-controller marker')
-                else:
+                used = [pki / 'rotation-candidate' / (prefix + previous['nonce'] + '.json')
+                        for prefix in ('used-controller-', 'used-ha-')]
+                consumed = False
+                for marker in used:
+                    if marker.exists() or marker.is_symlink():
+                        stage.require(file_bytes(marker, 0o600) == json_bytes({'nonce': previous['nonce']}),
+                                      'invalid used-evidence marker')
+                        consumed = True
+                if not consumed:
                     stage.require(all(previous[key] == value for key, value in expected.items()),
                                   'active challenge belongs to a different rotation state')
                     receipt_path = state / ROTATION_RECEIPT
@@ -709,6 +713,40 @@ def _decode_ha_proof_bytes(value, size):
     return data
 
 
+def _ha_rotation_challenge(pki, bridge, routing, state, network, *, after_switch=False,
+                           boot_id=None, now=None):
+    """Bind HA's challenge to independently validated controller evidence."""
+    controller = verify_rotation_controller(pki, bridge, routing, state, network,
+                                            after_switch=after_switch, boot_id=boot_id, now=now)
+    request_bytes = file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096)
+    request = stage.strict_json(request_bytes)
+    stage.require(type(request) is dict and request.get('nonce') == controller['nonce'],
+                  'controller challenge changed')
+    used = [pki / 'rotation-candidate' / (prefix + controller['nonce'] + '.json')
+            for prefix in ('used-ha-', 'used-controller-')]
+    stage.require(not any(path.exists() or path.is_symlink() for path in used),
+                  'rotation evidence already consumed')
+    challenge = {
+        **request, 'purpose': 'ha_ca_rotation', 'phase': 'after' if after_switch else 'before',
+        'bridge_epoch': controller['bridge_epoch'],
+    }
+    stage.require(not any(path.exists() or path.is_symlink() for path in used) and
+                  file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096) == request_bytes and
+                  verify_rotation_controller(pki, bridge, routing, state, network,
+                      after_switch=after_switch, boot_id=boot_id, now=now) == controller,
+                  'controller evidence changed during HA challenge creation')
+    return challenge, controller, request_bytes
+
+
+def ha_rotation_challenge(pki, bridge, routing, state, network, *, after_switch=False,
+                          boot_id=None, now=None):
+    """Return a fresh, validated HA challenge; this does not switch trust."""
+    challenge, _, _ = _ha_rotation_challenge(
+        pki, bridge, routing, state, network, after_switch=after_switch, boot_id=boot_id, now=now
+    )
+    return challenge
+
+
 def verify_ha_rotation_evidence(pki, bridge, routing, state, network, evidence, *,
                                 after_switch=False, boot_id=None, now=None):
     """Verify signed HA evidence against a pre-pinned identity and fresh controller proof.
@@ -717,16 +755,9 @@ def verify_ha_rotation_evidence(pki, bridge, routing, state, network, evidence, 
     certificate. Its caller must hold the certificate lock. Public-key
     provisioning and the replay-safe transition gate are separate work.
     """
-    controller = verify_rotation_controller(pki, bridge, routing, state, network,
-                                            after_switch=after_switch, boot_id=boot_id, now=now)
-    request_bytes = file_bytes(state / ROTATION_CHALLENGE, 0o600, limit=4096)
-    request = stage.strict_json(request_bytes)
-    stage.require(type(request) is dict and request.get('nonce') == controller['nonce'],
-                  'controller challenge changed')
-    challenge = {
-        **request, 'purpose': 'ha_ca_rotation', 'phase': 'after' if after_switch else 'before',
-        'bridge_epoch': controller['bridge_epoch'],
-    }
+    challenge, controller, request_bytes = _ha_rotation_challenge(
+        pki, bridge, routing, state, network, after_switch=after_switch, boot_id=boot_id, now=now
+    )
     stage.require(type(evidence) is dict and set(evidence) == {'challenge', 'public_key', 'signature'} and
                   type(evidence['challenge']) is dict and evidence['challenge'] == challenge and
                   type(evidence['challenge'].get('version')) is int and

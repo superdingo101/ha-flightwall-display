@@ -1023,6 +1023,8 @@ class ComposePkiTests(unittest.TestCase):
         pin = self.pki / 'installation/ha-identity.pub'
         current = now + 1_000_000_001
         with pki.locked(self.pki):
+            self.assertEqual(pki.ha_rotation_challenge(*self.paths, self.network,
+                             boot_id=boot, now=current), challenge)
             with self.assertRaises(FileNotFoundError):
                 pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence, boot_id=boot, now=current)
             stage.write(pin, (public + '\n').encode(), 0o600)
@@ -1045,6 +1047,8 @@ class ComposePkiTests(unittest.TestCase):
                                                 boot_id=boot, now=now + 7_000_000_000)
             used = self.pki / 'rotation-candidate' / ('used-ha-' + request['nonce'] + '.json')
             pki.atomic_file(used, pki.json_bytes({'nonce': request['nonce']}), 0o600)
+            with self.assertRaises(ValueError):
+                pki.ha_rotation_challenge(*self.paths, self.network, boot_id=boot, now=current)
             with self.assertRaises(ValueError):
                 pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
                                                 boot_id=boot, now=current)
@@ -1228,6 +1232,25 @@ class ComposePkiTests(unittest.TestCase):
                 pki.issue_rotation_challenge(*self.paths, self.network, boot_id=str(uuid4()), now=-1)
             self.assertEqual(before, self.snapshot())
             self.assertFalse((self.bridge / '.rotation-leaf').exists())
+
+    def test_consumed_ha_challenge_is_replaced_and_invalid_marker_rejected(self):
+        self.run_setup()
+        stage.write(self.state / 'owner-id', b'a' * 32, 0o600)
+        boot, now = str(uuid4()), 1_000_000_000
+        with pki.locked(self.pki):
+            pki.prepare_rotation(self.pki, self.bridge, self.routing, self.network)
+            pki.install_rotation_overlap(self.pki, self.bridge, self.routing, self.network)
+            first = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot, now=now)
+            marker = self.pki / 'rotation-candidate' / ('used-ha-' + first['nonce'] + '.json')
+            pki.atomic_file(marker, pki.json_bytes({'nonce': 'incorrect'}), 0o600)
+            with self.assertRaises(ValueError):
+                pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot, now=now + 1)
+            marker.unlink()
+            pki.atomic_file(marker, pki.json_bytes({'nonce': first['nonce']}), 0o600)
+            second = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot, now=now + 1)
+            self.assertNotEqual(first['nonce'], second['nonce'])
+            self.assertEqual(first['active_ca_sha256'], second['active_ca_sha256'])
+            self.assertEqual(first['leaf_sha256'], second['leaf_sha256'])
 
     def test_stale_challenge_can_be_replaced_after_leaf_renewal(self):
         self.run_setup()

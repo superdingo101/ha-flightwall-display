@@ -17,6 +17,12 @@ from homeassistant.util.file import WriteError
 from custom_components.flightwall_display.rotation_identity import RotationIdentity, evidence_bytes
 
 
+@pytest.fixture
+def hass_storage():
+    """Exercise the real HA storage files rather than the default memory mock."""
+    return {}
+
+
 def _decode(value):
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
