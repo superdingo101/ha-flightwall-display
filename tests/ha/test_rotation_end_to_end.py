@@ -13,6 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from aiohttp.test_utils import TestServer
+from aiohttp import web
 from homeassistant.config_entries import SOURCE_USER
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
@@ -91,6 +92,15 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
         original_context.set_servername_callback(lambda sock, _name, _initial: setattr(sock, 'context', active[0]))
         control, _ = make_apps(enrollment, state, tls_status=lambda: tls,
                                tls_rotation_bundle=lambda: offered[0], rotation_exchange=exchange)
+        responses = []
+
+        @web.middleware
+        async def observe_response(request, handler):
+            response = await handler(request)
+            responses.append(response.status)
+            return response
+
+        control.middlewares.insert(0, observe_response)
         server = TestServer(control)
         await server.start_server(ssl=original_context)
         boot, clock = str(uuid4()), [10_000_000_000]
@@ -147,10 +157,13 @@ lease.StatusClient(config, attestor=proof).read()
                       'boot': boot, 'clock': clock[0]}
             try:
                 _, errors = await asyncio.wait_for(child.communicate(json.dumps(params).encode()), timeout=15)
-            except asyncio.TimeoutError:
-                child.kill()
-                await child.wait()
-                raise
+            finally:
+                if child.returncode is None:
+                    try:
+                        child.kill()
+                    except ProcessLookupError:
+                        pass
+                    await asyncio.shield(child.wait())
             assert child.returncode == 0, errors.decode(errors='replace')
 
         try:
@@ -186,7 +199,9 @@ lease.StatusClient(config, attestor=proof).read()
             assert await hass.async_add_executor_job(tick) == 'awaiting_controller'
             clock[0] += 1
             if real_controller:
+                responses.clear()
                 await issue_controller_receipt(invalid_token=True)
+                assert 401 in responses
                 assert not (state_dir / 'rotation-attestation.json').exists()
                 assert await hass.async_add_executor_job(tick) == 'awaiting_controller'
             await issue_controller_receipt()
