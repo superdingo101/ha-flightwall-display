@@ -17,6 +17,15 @@ def decode(payload):
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_custom_headline_is_bounded_and_keeps_message_independent(self):
+        record = decode(encode_message("FIRST", "SECOND", headline="HOME STATUS"))["f"][0]
+        self.assertEqual((record["al_name"], record["al_short"]), ("HOME STATUS", "HOME STATUS"))
+        self.assertEqual((record["orig"], record["ac_name"]), ("FIRST", "SECOND"))
+        self.assertEqual(decode(encode_message("X", headline="A" * 14))["f"][0]["al_name"], "A" * 14)
+        for value in ("", " ", "A" * 15, "lowercase", "BAD!", "é", None, 1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                encode_message("TEST", headline=value)
+
     def test_matches_physical_profile_control(self):
         self.assertEqual(CONTENT_TYPE, "application/x-msgpack")
         self.assertEqual(

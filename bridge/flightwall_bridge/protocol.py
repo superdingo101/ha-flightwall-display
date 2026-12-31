@@ -13,6 +13,7 @@ import msgpack
 CONTENT_TYPE = "application/x-msgpack"
 FULL_ROW_WIDTH = 20  # app-declared; row 4's 20-character test remains outstanding
 HEADLINE = "HOME ASSISTANT"
+HEADLINE_WIDTH = 14  # conservative: physically rendered 14-character headings
 _TEXT = re.compile(rf"[A-Z0-9 ]{{1,{FULL_ROW_WIDTH}}}")
 
 
@@ -26,7 +27,8 @@ def _validate_line(value: str, name: str) -> str:
 
 
 def encode_message(
-    line1: str, line2: str | None = None, *, fixture_id: int = 1
+    line1: str, line2: str | None = None, *, fixture_id: int = 1,
+    headline: str = HEADLINE,
 ) -> bytes:
     """Encode a single fully synthetic message for local display testing.
 
@@ -35,6 +37,9 @@ def encode_message(
     The caller must separately manage identity/revision and expiry.
     """
     line1 = _validate_line(line1, "line1")
+    headline = _validate_line(headline, "headline")
+    if len(headline) > HEADLINE_WIDTH:
+        raise ValueError(f"headline must contain at most {HEADLINE_WIDTH} characters")
     if line2 is None or (type(line2) is str and line2 == ""):
         line2 = " "
     else:
@@ -49,10 +54,10 @@ def encode_message(
         "ac_type": "LOCAL",
         "ac_name": line2,
         "al_code": "",
-        "al_name": HEADLINE,
+        "al_name": headline,
         "al_op": "",
         "al_paint": "",
-        "al_short": HEADLINE,
+        "al_short": headline,
         "alt_b": 1000.0,
         "alt_g": 1000.0,
         "cs": "LOCAL" + suffix,

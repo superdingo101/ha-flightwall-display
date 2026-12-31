@@ -13,7 +13,7 @@ from homeassistant.helpers.service import async_register_admin_service
 
 from .client import BridgeError
 from .const import (
-    CONF_DISPLAY_ID, CONF_LABEL, DEFAULT_TTL, DOMAIN, FULL_ROW_WIDTH, MAX_TTL,
+    CONF_DISPLAY_ID, CONF_LABEL, DEFAULT_TTL, DOMAIN, FULL_ROW_WIDTH, HEADLINE_WIDTH, MAX_TTL,
     MIN_TTL, SERVICE_CLEAR, SERVICE_SHOW,
 )
 from .coordinator import FlightWallConfigEntry, async_create_coordinator
@@ -24,6 +24,7 @@ SHOW_SCHEMA = vol.Schema({
     vol.Required(CONF_DEVICE_ID): cv.string,
     vol.Required("line1"): vol.All(str, vol.Length(min=1, max=FULL_ROW_WIDTH)),
     vol.Optional("line2", default=""): vol.All(str, vol.Length(max=FULL_ROW_WIDTH)),
+    vol.Optional("headline"): vol.All(str, vol.Length(min=1, max=HEADLINE_WIDTH)),
     vol.Optional("duration", default=DEFAULT_TTL): vol.All(
         lambda x: x if type(x) is int else _invalid_duration(),
         vol.Range(min=MIN_TTL, max=MAX_TTL),
@@ -58,6 +59,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 await coordinator.client.show(
                     coordinator.display_id, call.data["line1"], call.data["line2"],
                     call.data["duration"],
+                    **({"headline": call.data["headline"]} if "headline" in call.data else {}),
                 )
             else:
                 await coordinator.client.clear(coordinator.display_id)

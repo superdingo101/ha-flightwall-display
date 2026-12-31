@@ -29,6 +29,17 @@ class StateTests(unittest.TestCase):
             self.state.mutate(method, body)
         self.assertEqual(ctx.exception.code, code)
 
+    def test_headline_replacement_and_retries(self):
+        body = self.body(headline="HOME STATUS")
+        receipt = self.state.mutate("set", body)
+        record = msgpack.unpackb(self.state.snapshot()[1])["f"][0]
+        self.assertEqual(record["al_name"], "HOME STATUS")
+        self.assertEqual(self.state.mutate("set", body), receipt)
+        self.assert_error("operation_conflict", "set", {**body, "headline": "OTHER"})
+        self.state.mutate("set", self.body(line1="REPLACED"))
+        self.assertEqual(msgpack.unpackb(self.state.snapshot()[1])["f"][0]["al_name"], "HOME ASSISTANT")
+        self.assert_error("invalid_text", "set", self.body(headline="A" * 15))
+
     def test_expiry_and_clear_do_not_revive_previous_content(self):
         self.assertEqual(self.state.status()["desired_state"], "idle")
         first = self.state.mutate("set", self.body(ttl_seconds=60))
@@ -160,4 +171,3 @@ class StateTests(unittest.TestCase):
     def test_long_message_routing_window_is_capped(self):
         self.state.mutate("set", self.body(ttl_seconds=3600))
         self.assertEqual(self.state.status()["routing_remaining_seconds"], 3600)
-
