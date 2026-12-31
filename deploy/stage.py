@@ -171,21 +171,21 @@ def generate_ca(pki):
     ca_cert.chmod(0o444)
 
 
-def generate_leaf(pki, bridge, control, *, work=None):
+def generate_leaf(pki, bridge, control, *, work=None, days=365):
     control = private_ip(control)
+    require(type(days) is int and 1 <= days <= 365, 'invalid server certificate lifetime')
     ca_key, ca_cert = pki / 'ca.key', pki / 'ca.pem'
     work = pki if work is None else work
     key, cert, csr = bridge / 'key.pem', bridge / 'cert.pem', work / 'server.csr'
     ext = work / 'server.ext'
-    # A full 365-day leaf must not outlive the signing CA. Allow one day
-    # of margin for generation time and clock differences.
-    openssl('x509', '-in', ca_cert, '-noout', '-checkend', str(366 * 86400))
+    # Keep a full day of margin between the leaf and its signing CA.
+    openssl('x509', '-in', ca_cert, '-noout', '-checkend', str((days + 1) * 86400))
     openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-subj', '/CN=FlightWall Local Bridge', '-keyout', key, '-out', csr)
     write(ext, (f'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:{control}\n').encode(), 0o600)
     openssl('x509', '-req', '-in', csr, '-CA', ca_cert, '-CAkey', ca_key,
-            '-set_serial', '0x' + secrets.token_hex(16), '-days', '365', '-sha256', '-extfile', ext, '-out', cert)
+            '-set_serial', '0x' + secrets.token_hex(16), '-days', str(days), '-sha256', '-extfile', ext, '-out', cert)
     openssl('verify', '-purpose', 'sslserver', '-verify_ip', control, '-CAfile', ca_cert, cert)
-    openssl('x509', '-in', cert, '-noout', '-checkend', '2592000')
+    openssl('x509', '-in', cert, '-noout', '-checkend', str(min(30, days - 1) * 86400))
     key.chmod(0o600)
     cert.chmod(0o444)
     csr.unlink()
@@ -293,3 +293,4 @@ def main(argv=None):
 
 if __name__ == '__main__':
     sys.exit(main())
+

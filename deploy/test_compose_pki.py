@@ -59,6 +59,37 @@ class ComposePkiTests(unittest.TestCase):
             os.seteuid(0)
             os.setegid(previous_group)
 
+    def test_short_lived_ca_can_issue_and_renew_a_bounded_leaf(self):
+        def short_authority(path):
+            stage.openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-sha256', '-days', '45',
+                          '-subj', '/CN=Short FlightWall Test CA', '-keyout', path / 'ca.key',
+                          '-out', path / 'ca.pem', '-addext', 'basicConstraints=critical,CA:TRUE,pathlen:0',
+                          '-addext', 'keyUsage=critical,keyCertSign,cRLSign')
+            (path / 'ca.key').chmod(0o600)
+            (path / 'ca.pem').chmod(0o444)
+
+        with patch.object(stage, 'generate_ca', side_effect=short_authority):
+            self.run_setup()
+        authority = self.pki / 'installation'
+        self.assertLessEqual(pki._available_leaf_days(authority / 'ca.pem'), 43)
+        self.assertTrue(certs.valid_for(self.bridge / 'tls/cert.pem', 30 * certs.DAY))
+        pki.verify_pair(self.bridge / 'tls/cert.pem', self.bridge / 'tls/key.pem',
+                        authority / 'ca.pem', self.network['control'])
+        first = (self.bridge / 'tls/cert.pem').read_bytes()
+        self.run_setup()
+        self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), first)
+        self.run_setup(force=True)
+        self.assertNotEqual((self.bridge / 'tls/cert.pem').read_bytes(), first)
+
+    def test_nearly_expired_ca_keeps_a_still_valid_leaf(self):
+        self.run_setup()
+        before = (self.bridge / 'tls/cert.pem').read_bytes()
+        with patch.object(pki, '_available_leaf_days', return_value=0):
+            self.run_setup()
+            self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(), before)
+            with self.assertRaises(ValueError):
+                self.run_setup(force=True)
+
     def test_create_restart_and_renew(self):
         self.run_setup()
         before = self.snapshot()

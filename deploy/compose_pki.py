@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -181,10 +182,20 @@ def create_authority(pki, bridge, routing, state, network, label, source):
     return authority
 
 
+def _available_leaf_days(ca):
+    """Return a leaf lifetime bounded by the current CA's remaining validity."""
+    output = stage.openssl('x509', '-in', ca, '-noout', '-enddate').decode('ascii').strip()
+    stage.require(output.startswith('notAfter='), 'invalid CA expiration')
+    expiry = datetime.strptime(output.removeprefix('notAfter='), '%b %d %H:%M:%S %Y %Z')
+    remaining = int(expiry.replace(tzinfo=timezone.utc).timestamp() - time.time())
+    return min(365, max(0, (remaining - certs.DAY) // certs.DAY))
+
+
 def leaf(bridge, authority, network, *, force=False):
     active = bridge / 'tls'
     pending = bridge / '.tls-pending'
     ca = authority / 'ca.pem'
+    days = _available_leaf_days(ca)
     # Both paths share a volume; never mount the individual TLS files.
     # If interrupted before or after exchange, the active path is either
     # absent (first boot) or a complete generation. Validate before cleanup.
@@ -194,9 +205,11 @@ def leaf(bridge, authority, network, *, force=False):
         file_bytes(active / 'key.pem', 0o600, stage.BRIDGE_UID)
         verify_pair(active / 'cert.pem', active / 'key.pem', ca,
                     network['control'], check_time=False)
-        if not force and certs.valid_for(active / 'cert.pem', 30 * certs.DAY):
+        renewal_threshold = min(30, max(0, days - 1)) * certs.DAY
+        if not force and certs.valid_for(active / 'cert.pem', renewal_threshold):
             remove_pending(pending)
             return
+    stage.require(days >= 1, 'CA validity is too short for a replacement leaf')
     remove_pending(pending)
     pending.mkdir(mode=0o700)
     # OpenSSL work files stay in a separate private scratch directory. The
@@ -206,7 +219,7 @@ def leaf(bridge, authority, network, *, force=False):
     candidate = pending / 'tls'
     candidate.mkdir()
     candidate.chmod(0o755)
-    stage.generate_leaf(authority, candidate, network['control'], work=work)
+    stage.generate_leaf(authority, candidate, network['control'], work=work, days=days)
     os.chown(candidate / 'key.pem', stage.BRIDGE_UID, stage.BRIDGE_UID)
     verify_pair(candidate / 'cert.pem', candidate / 'key.pem', ca, network['control'])
     sync_files(candidate)
