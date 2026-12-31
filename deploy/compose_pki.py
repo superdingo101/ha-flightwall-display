@@ -714,6 +714,83 @@ def _decode_ha_proof_bytes(value, size):
     return data
 
 
+def initialize_rotation_exchange(path):
+    """Create a dedicated bridge-owned mailbox, without exposing CA keys."""
+    info = path.lstat()
+    stage.require(stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o022,
+                  'unsafe rotation mailbox')
+    if ((info.st_uid, info.st_gid) == (stage.BRIDGE_UID, stage.BRIDGE_UID) and
+            stat.S_IMODE(info.st_mode) == 0o700):
+        return
+    if (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID):
+        stage.require(not any(path.iterdir()), 'unexpected uninitialized rotation mailbox contents')
+        path.chmod(0o700)
+        os.chown(path, stage.BRIDGE_UID, stage.BRIDGE_UID)
+        certs.fsync_directory(path)
+    else:
+        stage.require((info.st_uid, info.st_gid) == (stage.BRIDGE_UID, stage.BRIDGE_UID) and
+                      stat.S_IMODE(info.st_mode) == 0o700, 'unsafe rotation mailbox owner')
+
+
+def read_rotation_message(path, name):
+    """Read one bounded message through a stable, no-follow descriptor."""
+    stage.require(name in ('registration', 'acknowledgment'), 'invalid rotation mailbox message')
+    parent = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(parent)
+        stage.require(stat.S_ISDIR(info.st_mode) and
+                      (info.st_uid, info.st_gid) == (stage.BRIDGE_UID, stage.BRIDGE_UID) and
+                      stat.S_IMODE(info.st_mode) == 0o700, 'unsafe rotation mailbox')
+        try:
+            fd = os.open(name + '.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            return None
+    finally:
+        os.close(parent)
+    try:
+        before = os.fstat(fd)
+        stage.require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and
+                      (before.st_uid, before.st_gid) == (stage.BRIDGE_UID, stage.BRIDGE_UID) and
+                      stat.S_IMODE(before.st_mode) == 0o600 and 0 < before.st_size <= 4096,
+                      'unsafe rotation mailbox message')
+        raw = os.read(fd, 4097)
+        after = os.fstat(fd)
+        stage.require(len(raw) == before.st_size and
+                      (before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns) ==
+                      (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns),
+                      'rotation mailbox message changed')
+        value = stage.strict_json(raw)
+        stage.require(type(value) is dict, 'invalid rotation mailbox message')
+        return value
+    finally:
+        os.close(fd)
+
+
+def publish_ha_challenge(bridge, challenge):
+    """Publish only bounded public challenge data through the read-only volume."""
+    target = bridge / 'rotation-challenge.json'
+    pending = bridge / '.rotation-challenge.pending'
+    raw = json_bytes(challenge)
+    stage.require(type(challenge) is dict and 0 < len(raw) <= 4096, 'invalid HA challenge')
+    if target.exists() or target.is_symlink():
+        if file_bytes(target, 0o444, limit=4096) == raw:
+            return
+    if pending.exists() or pending.is_symlink():
+        info = pending.lstat()
+        stage.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
+                      (info.st_uid, info.st_gid) == (ROOT_UID, ROOT_UID) and
+                      not stat.S_IMODE(info.st_mode) & ~0o644, 'unsafe pending HA challenge')
+        pending.unlink()
+    stage.write(pending, raw, 0o444)
+    fd = os.open(pending, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(pending, target)
+    certs.fsync_directory(bridge)
+
+
 def _verify_ha_signature(public, signature, message):
     with tempfile.TemporaryDirectory(prefix='flightwall-ha-proof-') as temp:
         directory = Path(temp)
@@ -737,6 +814,7 @@ def pin_ha_identity(pki, network, registration):
     """
     authority = pki / 'installation'
     identity = stage.strict_json(file_bytes(authority / 'identity.json', 0o600))
+    file_bytes(authority / 'ca.pem', 0o444)
     stage.require(identity['network'] == network, 'network settings changed')
     stage.require(type(registration) is dict and set(registration) ==
                   {'version', 'display_id', 'active_ca_sha256', 'public_key', 'signature'} and

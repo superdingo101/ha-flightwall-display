@@ -185,6 +185,8 @@ async def test_registration_pins_only_original_ha_identity(hass, tmp_path, monke
     record = installation / "identity.json"
     record.write_bytes(pki.json_bytes({"network": {}, "display_id": challenge["display_id"]}))
     record.chmod(0o600)
+    (installation / "ca.pem").write_bytes(b"synthetic certificate")
+    (installation / "ca.pem").chmod(0o444)
     with patch.object(pki, "ROOT_UID", os.getuid()), \
          patch.object(pki, "_certificate_sha256", return_value=challenge["active_ca_sha256"]):
         await hass.async_add_executor_job(pki.pin_ha_identity, tmp_path, {}, registration)

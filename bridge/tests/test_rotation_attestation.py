@@ -63,7 +63,7 @@ class RotationAttestationTests(unittest.TestCase):
         path.write_text(json.dumps(value))
         path.chmod(0o600)
 
-    def test_valid_proof_is_bound_and_written_once(self):
+    def test_valid_proof_is_bound_and_not_rewritten_early(self):
         self.proof.observe(self.status, self.context, self.leaf)
         self.assertFalse((self.state / attestation.RECEIPT).exists())
         self.challenge(self.request)
@@ -80,6 +80,20 @@ class RotationAttestationTests(unittest.TestCase):
         self.assertEqual(receipt['issued_monotonic_ns'], 123456)
         self.proof.observe(self.status, self.context, self.leaf)
         self.assertEqual(receipt_path.read_bytes(), first)
+
+    def test_active_challenge_refreshes_only_after_a_new_verified_observation(self):
+        self.request['expires_monotonic_ns'] = 30_000_100_000
+        self.challenge(self.request)
+        now = [123456]
+        self.proof.clock = lambda: now[0]
+        self.proof.observe(self.status, self.context, self.leaf)
+        path = self.state / attestation.RECEIPT
+        first = path.read_bytes()
+        now[0] += attestation.REFRESH_NS
+        self.proof.observe(self.status, self.context, b'wrong leaf')
+        self.assertEqual(path.read_bytes(), first)
+        self.proof.observe(self.status, self.context, self.leaf)
+        self.assertEqual(json.loads(path.read_bytes())['issued_monotonic_ns'], now[0])
 
     def test_refuses_mismatched_handshake_or_status(self):
         self.challenge(self.request)

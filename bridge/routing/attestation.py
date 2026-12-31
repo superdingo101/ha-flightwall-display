@@ -15,6 +15,7 @@ CHALLENGE = 'rotation-challenge.json'
 RECEIPT = 'rotation-attestation.json'
 MAX_BYTES = 4096
 MAX_CHALLENGE_NS = 60_000_000_000
+REFRESH_NS = 2_000_000_000
 _HEX64 = re.compile(r'[0-9a-f]{64}')
 _HEX32 = re.compile(r'[0-9a-f]{32}')
 
@@ -58,7 +59,7 @@ def _uuid(value):
 
 
 class RotationAttestor:
-    """Write at most one receipt per nonce; never initiate network requests."""
+    """Refresh verified receipts for an active nonce; never initiate requests."""
 
     def __init__(self, state_dir, display_id, *, boot_id=None, clock=time.monotonic_ns):
         self.state = Path(state_dir)
@@ -69,6 +70,7 @@ class RotationAttestor:
             raise ValueError('invalid rotation identity')
         self.clock = clock
         self.last_nonce = None
+        self.last_issued_ns = None
 
     def observe(self, status, context, peer_leaf):
         info = self.state.lstat()
@@ -104,7 +106,8 @@ class RotationAttestor:
         if (type(now) is not int or
                 not request['created_monotonic_ns'] <= now <= request['expires_monotonic_ns']):
             raise ValueError('expired rotation challenge')
-        if request['nonce'] == self.last_nonce:
+        if (request['nonce'] == self.last_nonce and self.last_issued_ns is not None and
+                0 <= now - self.last_issued_ns < REFRESH_NS):
             return
         roots = sorted(hashlib.sha256(cert).hexdigest() for cert in context.get_ca_certs(binary_form=True))
         tls = status.get('tls') if type(status) is dict else None
@@ -148,3 +151,4 @@ class RotationAttestor:
         finally:
             os.close(directory)
         self.last_nonce = request['nonce']
+        self.last_issued_ns = now

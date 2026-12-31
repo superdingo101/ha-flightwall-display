@@ -18,6 +18,7 @@ import stage
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bridge'))
 import flightwall_trust
 from routing import attestation
+from flightwall_bridge.rotation_exchange import RotationExchange
 
 
 class ComposePkiTests(unittest.TestCase):
@@ -989,6 +990,24 @@ class ComposePkiTests(unittest.TestCase):
                             pki.abort_rotation_leaf_switch(paths[0], paths[1], paths[2], self.network)
                         self.assertEqual((paths[1] / 'tls/cert.pem').read_bytes(), new_leaf)
                         self.assertFalse((paths[0] / 'rotation-candidate/switch-rollback.json').exists())
+
+    def test_mailbox_checks_owner_and_publishes_bounded_challenges(self):
+        mailbox = self.root / 'exchange'
+        mailbox.mkdir(mode=0o700)
+        pki.initialize_rotation_exchange(mailbox)
+        challenge_path = self.bridge / 'rotation-challenge.json'
+        exchange = RotationExchange(mailbox, challenge_path, root_uid=pki.ROOT_UID)
+        self.assertIsNone(pki.read_rotation_message(mailbox, 'registration'))
+        exchange.publish('registration', {'registration': 'test'})
+        self.assertEqual(pki.read_rotation_message(mailbox, 'registration'), {'registration': 'test'})
+        pki.publish_ha_challenge(self.bridge, {'nonce': 'one'})
+        self.assertEqual(exchange.challenge(), {'nonce': 'one'})
+        pki.publish_ha_challenge(self.bridge, {'nonce': 'two'})
+        self.assertEqual(exchange.challenge(), {'nonce': 'two'})
+        (mailbox / 'registration.json').unlink()
+        (mailbox / 'registration.json').symlink_to(challenge_path)
+        with self.assertRaises(OSError):
+            pki.read_rotation_message(mailbox, 'registration')
 
     def test_pin_registration_requires_possession_and_refuses_replacement(self):
         self.run_setup()
