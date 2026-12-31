@@ -1216,6 +1216,48 @@ class ComposePkiTests(unittest.TestCase):
             self.assertFalse((self.pki / 'rotation-candidate').exists())
         self.run_setup()
 
+    def test_background_tick_recovers_switch_and_rollback_without_restart(self):
+        for transition in ('switch', 'rollback'):
+            with self.subTest(transition=transition), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = [root / name for name in ('pki', 'bridge', 'routing', 'state')]
+                for path in paths:
+                    path.mkdir()
+                pki.reconcile(*paths, self.network, 'Synthetic display')
+                authority, bridge, routing, state = paths
+                stage.write(state / 'owner-id', b'a' * 32, 0o600)
+                pin = base64.urlsafe_b64encode(b'x' * 32).rstrip(b'=') + b'\n'
+                stage.write(authority / 'installation/ha-identity.pub', pin, 0o600)
+                mailbox = root / 'exchange'
+                mailbox.mkdir(mode=0o700)
+                pki.initialize_rotation_exchange(mailbox)
+                original_leaf = (bridge / 'tls/cert.pem').read_bytes()
+                original_ca = (bridge / 'ca.pem').read_bytes()
+                with pki.locked(authority):
+                    pki.prepare_rotation(authority, bridge, routing, self.network)
+                    pki.install_rotation_overlap(authority, bridge, routing, self.network)
+                    if transition == 'switch':
+                        with patch.object(certs, 'exchange', side_effect=OSError('interrupted')), \
+                                self.assertRaises(OSError):
+                            pki.switch_rotation_leaf(authority, bridge, routing, self.network)
+                        result = pki.rotation_tick(*paths, mailbox, self.network, boot_id=str(uuid4()), now=100)
+                        self.assertEqual(result, 'awaiting_controller')
+                        self.assertNotEqual((bridge / 'tls/cert.pem').read_bytes(), original_leaf)
+                    else:
+                        original = pki._replace_overlap
+
+                        def interrupt(*args):
+                            original(*args)
+                            raise OSError('interrupted')
+
+                        with patch.object(pki, '_replace_overlap', side_effect=interrupt), \
+                                self.assertRaises(OSError):
+                            pki.abort_rotation_overlap(authority, bridge, routing, self.network)
+                        result = pki.rotation_tick(*paths, mailbox, self.network, boot_id=str(uuid4()), now=100)
+                        self.assertEqual(result, 'rollback_completed')
+                        self.assertEqual((bridge / 'ca.pem').read_bytes(), original_ca)
+                        self.assertEqual((routing / 'ca.pem').read_bytes(), original_ca)
+
     def test_retirement_recovers_after_interrupted_promotion(self):
         for failure in ('exchange', 'trust', 'second_trust', 'cleanup', 'previous_cleanup'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:

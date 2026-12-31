@@ -1051,6 +1051,27 @@ def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=Non
         resume_rotation_retirement(pki, bridge, routing, network)
         clear_ha_challenge(bridge)
         return 'retired'
+    candidate = pki / 'rotation-candidate'
+    switch_rollback = candidate / 'switch-rollback.json'
+    rollback = candidate / 'rollback.json'
+    switching = candidate / 'switch.json'
+    if switch_rollback.exists() or switch_rollback.is_symlink():
+        abort_rotation_leaf_switch(pki, bridge, routing, network)
+        clear_ha_challenge(bridge)
+        return 'rollback_completed'
+    if rollback.exists() or rollback.is_symlink():
+        abort_rotation_overlap(pki, bridge, routing, network)
+        clear_ha_challenge(bridge)
+        return 'rollback_completed'
+    if switching.exists() or switching.is_symlink():
+        try:
+            _, _, active, _, old_leaf, _ = _rotation_leaf_switch_state(pki, bridge, routing, network)
+            if active == old_leaf:
+                resume_rotation_leaf_switch(pki, bridge, routing, network)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            abort_rotation_leaf_switch(pki, bridge, routing, network)
+            clear_ha_challenge(bridge)
+            return 'rollback_completed'
     pin = pki / 'installation/ha-identity.pub'
     if not (pin.exists() or pin.is_symlink()):
         registration = read_rotation_message(exchange, 'registration')
@@ -1060,13 +1081,11 @@ def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=Non
     public_key = file_bytes(pin, 0o600, limit=128).decode('ascii').strip()
     _decode_ha_proof_bytes(public_key, 32)
     _publish_ha_data(bridge, 'identity', {'public_key': public_key})
-    candidate = pki / 'rotation-candidate'
     if not (candidate.exists() or candidate.is_symlink()):
         if certs.valid_for(pki / 'installation/ca.pem', 400 * certs.DAY):
             clear_ha_challenge(bridge)
             return 'idle'
         prepare_rotation(pki, bridge, routing, network)
-    switching = candidate / 'switch.json'
     after_switch = switching.exists() or switching.is_symlink()
     if not after_switch:
         install_rotation_overlap(pki, bridge, routing, network)
