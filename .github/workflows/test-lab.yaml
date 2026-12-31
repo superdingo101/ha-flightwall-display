@@ -64,4 +64,4 @@ jobs:
       - run: docker build --target bridge -t flightwall-bridge:ci bridge
       - run: docker build --target routing -t flightwall-routing:ci bridge
       - run: docker build -t flightwall-certificates:ci deploy
-      - run: PYTHONPATH=.:bridge python -c 'import pytest; raise SystemExit(pytest.main(["tests/ha/compose_rotation_acceptance.py", "-q"]))'
+      - run: PYTHONPATH=.:bridge python -c 'import homeassistant; import pytest; raise SystemExit(pytest.main(["tests/ha/compose_rotation_acceptance.py", "-q"]))'

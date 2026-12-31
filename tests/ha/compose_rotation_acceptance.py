@@ -169,11 +169,25 @@ with p.locked(Path('/pki')):
     await hass.async_add_executor_job(read, prepare)
     await hass.async_add_executor_job(docker, 'restart', names['cert-service'])
     await wait_refresh(lambda: exists('/pki/rotation-candidate/overlap.json'))
+    await wait_refresh(lambda: read(
+        "from pathlib import Path; print(Path('/bridge/ca.pem').read_text().count('BEGIN CERTIFICATE'))"
+    ).strip() == '2')
+    # The bridge refreshes its TLS generation on a new handshake; HA can
+    # otherwise keep its already-open connection alive indefinitely here.
+    def reload_bridge_tls():
+        context = ssl.create_default_context(cadata=old_ca)
+        with socket.create_connection((CONTROL, 18081), timeout=5) as raw:
+            with context.wrap_socket(raw, server_hostname=CONTROL):
+                pass
+    await hass.async_add_executor_job(reload_bridge_tls)
     candidate_ca = await hass.async_add_executor_job(
         read, "from pathlib import Path; print(Path('/pki/rotation-candidate/ca.pem').read_text())")
     old_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(old_ca)).hexdigest()
     candidate_fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(candidate_ca)).hexdigest()
-    await wait_refresh(lambda: set(coordinator.trusted_ca_sha256) == {old_fingerprint, candidate_fingerprint})
+    await wait_refresh(lambda: (
+        set(coordinator.trusted_ca_sha256) == {old_fingerprint, candidate_fingerprint}
+        and coordinator.data.get('ha_verified_active_ca_sha256') == old_fingerprint
+    ))
     overlap_status = await coordinator.client.status(identity['display_id'])
     assert overlap_status['tls']['active_ca_sha256'] == old_fingerprint
     assert coordinator.data['ha_verified_active_ca_sha256'] == old_fingerprint
