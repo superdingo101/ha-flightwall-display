@@ -304,6 +304,19 @@ class BridgeClient:
             raise BridgeIncompatible("This test integration requires exactly one enrolled display")
         return _descriptor(displays[0])
 
+    async def rotation_identity(self, display_id: str) -> str | None:
+        """Read the certificate service's pinned public HA identity."""
+        if not _uuid(display_id) or self._tls_context is None:
+            raise BridgeIncompatible("Explicit verified trust is required for CA rotation")
+        result = await self._request("GET", f"/v1/displays/{display_id}/rotation/identity",
+                                     optional_not_found=True)
+        if result is None:
+            return None
+        if (set(result) != {"public_key"} or type(result["public_key"]) is not str or
+                re.fullmatch(r"[A-Za-z0-9_-]{43}", result["public_key"]) is None):
+            raise BridgeIncompatible("Invalid HA rotation identity")
+        return result["public_key"]
+
     async def rotation_challenge(self, display_id: str) -> dict | None:
         """Read an optional challenge only through the enrolled TLS channel."""
         if not _uuid(display_id) or self._tls_context is None:

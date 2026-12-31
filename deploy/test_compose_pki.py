@@ -45,6 +45,20 @@ class ComposePkiTests(unittest.TestCase):
         return {str(p.relative_to(self.root)): p.read_bytes()
                 for p in self.root.rglob('*') if p.is_file()}
 
+    def as_bridge(self, function, *args, **kwargs):
+        """Exercise the actual mailbox owner in privileged CI as well as locally."""
+        if os.geteuid() != 0 or stage.BRIDGE_UID == 0:
+            return function(*args, **kwargs)
+        self.root.chmod(0o711)
+        previous_group = os.getegid()
+        os.setegid(stage.BRIDGE_UID)
+        os.seteuid(stage.BRIDGE_UID)
+        try:
+            return function(*args, **kwargs)
+        finally:
+            os.seteuid(0)
+            os.setegid(previous_group)
+
     def test_create_restart_and_renew(self):
         self.run_setup()
         before = self.snapshot()
@@ -996,14 +1010,16 @@ class ComposePkiTests(unittest.TestCase):
         mailbox.mkdir(mode=0o700)
         pki.initialize_rotation_exchange(mailbox)
         challenge_path = self.bridge / 'rotation-challenge.json'
-        exchange = RotationExchange(mailbox, challenge_path, root_uid=pki.ROOT_UID)
+        exchange = self.as_bridge(RotationExchange, mailbox, challenge_path, root_uid=pki.ROOT_UID)
         self.assertIsNone(pki.read_rotation_message(mailbox, 'registration'))
-        exchange.publish('registration', {'registration': 'test'})
+        self.as_bridge(exchange.publish, 'registration', {'registration': 'test'})
         self.assertEqual(pki.read_rotation_message(mailbox, 'registration'), {'registration': 'test'})
         pki.publish_ha_challenge(self.bridge, {'nonce': 'one'})
-        self.assertEqual(exchange.challenge(), {'nonce': 'one'})
+        self.assertEqual(self.as_bridge(exchange.challenge), {'nonce': 'one'})
         pki.publish_ha_challenge(self.bridge, {'nonce': 'two'})
-        self.assertEqual(exchange.challenge(), {'nonce': 'two'})
+        self.assertEqual(self.as_bridge(exchange.challenge), {'nonce': 'two'})
+        pki._publish_ha_data(self.bridge, 'identity', {'public_key': 'a' * 43})
+        self.assertEqual(self.as_bridge(exchange.identity), {'public_key': 'a' * 43})
         (mailbox / 'registration.json').unlink()
         (mailbox / 'registration.json').symlink_to(challenge_path)
         with self.assertRaises(OSError):
@@ -1072,7 +1088,8 @@ class ComposePkiTests(unittest.TestCase):
         mailbox = self.root / 'exchange'
         mailbox.mkdir(mode=0o700)
         pki.initialize_rotation_exchange(mailbox)
-        exchange = RotationExchange(mailbox, self.bridge / 'rotation-challenge.json', root_uid=pki.ROOT_UID)
+        exchange = self.as_bridge(RotationExchange, mailbox, self.bridge / 'rotation-challenge.json',
+                                  root_uid=pki.ROOT_UID)
         with pki.locked(self.pki):
             self.assertEqual(pki.ha_rotation_challenge(*self.paths, self.network,
                              boot_id=boot, now=current), challenge)
@@ -1081,7 +1098,7 @@ class ComposePkiTests(unittest.TestCase):
             stage.write(pin, (public + '\n').encode(), 0o600)
             self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
                                                boot_id=boot, now=current), 'awaiting_home_assistant')
-            self.assertEqual(exchange.challenge(), challenge)
+            self.assertEqual(self.as_bridge(exchange.challenge), challenge)
             verified = pki.verify_ha_rotation_evidence(*self.paths, self.network, evidence,
                                                        boot_id=boot, now=current)
             self.assertEqual(verified['nonce'], request['nonce'])
@@ -1168,7 +1185,7 @@ class ComposePkiTests(unittest.TestCase):
             used.unlink()
             controller_used.unlink()
             old_leaf = (self.bridge / 'tls/cert.pem').read_bytes()
-            exchange.publish('acknowledgment', evidence)
+            self.as_bridge(exchange.publish, 'acknowledgment', evidence)
             self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
                                                boot_id=boot, now=current), 'switched')
             self.assertNotEqual((self.bridge / 'tls/cert.pem').read_bytes(), old_leaf)
@@ -1189,9 +1206,8 @@ class ComposePkiTests(unittest.TestCase):
             text.write_bytes(pki.HA_EVIDENCE_DOMAIN + json.dumps(
                 after, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode('ascii'))
             stage.openssl('pkeyutl', '-sign', '-rawin', '-inkey', key, '-in', text, '-out', signature)
-            exchange.publish('acknowledgment', {'challenge': after, 'public_key': public,
-                                                'signature': base64.urlsafe_b64encode(
-                                                    signature.read_bytes()).rstrip(b'=').decode()})
+            self.as_bridge(exchange.publish, 'acknowledgment', {'challenge': after, 'public_key': public,
+                           'signature': base64.urlsafe_b64encode(signature.read_bytes()).rstrip(b'=').decode()})
             self.assertEqual(pki.rotation_tick(*self.paths, mailbox, self.network,
                                                boot_id=boot, now=next_time), 'retired')
             self.assertEqual((self.pki / 'installation/ca.pem').read_bytes(), new_ca)

@@ -766,12 +766,13 @@ def read_rotation_message(path, name):
         os.close(fd)
 
 
-def publish_ha_challenge(bridge, challenge):
-    """Publish only bounded public challenge data through the read-only volume."""
-    target = bridge / 'rotation-challenge.json'
-    pending = bridge / '.rotation-challenge.pending'
-    raw = json_bytes(challenge)
-    stage.require(type(challenge) is dict and 0 < len(raw) <= 4096, 'invalid HA challenge')
+def _publish_ha_data(bridge, name, value):
+    stage.require(name in ('challenge', 'identity') and type(value) is dict,
+                  'invalid published HA rotation data')
+    target = bridge / ('rotation-' + name + '.json')
+    pending = bridge / ('.rotation-' + name + '.pending')
+    raw = json_bytes(value)
+    stage.require(0 < len(raw) <= 4096, 'invalid HA rotation data')
     if target.exists() or target.is_symlink():
         if file_bytes(target, 0o444, limit=4096) == raw:
             return
@@ -789,6 +790,11 @@ def publish_ha_challenge(bridge, challenge):
         os.close(fd)
     os.replace(pending, target)
     certs.fsync_directory(bridge)
+
+
+def publish_ha_challenge(bridge, challenge):
+    """Publish bounded public challenge data through the read-only volume."""
+    _publish_ha_data(bridge, 'challenge', challenge)
 
 
 def clear_ha_challenge(bridge):
@@ -1051,6 +1057,9 @@ def rotation_tick(pki, bridge, routing, state, exchange, network, *, boot_id=Non
         if registration is None:
             return 'awaiting_registration'
         pin_ha_identity(pki, network, registration)
+    public_key = file_bytes(pin, 0o600, limit=128).decode('ascii').strip()
+    _decode_ha_proof_bytes(public_key, 32)
+    _publish_ha_data(bridge, 'identity', {'public_key': public_key})
     candidate = pki / 'rotation-candidate'
     if not (candidate.exists() or candidate.is_symlink()):
         if certs.valid_for(pki / 'installation/ca.pem', 400 * certs.DAY):
@@ -1370,7 +1379,10 @@ def reconcile(pki, bridge, routing, state, network, label, *, source=None, force
             atomic_file(path / 'token', (token + '\n').encode(), 0o600, owner)
             atomic_file(path / (path.name + '.json'), json_bytes(cfg), mode)
         if not certs.valid_for(authority / 'ca.pem', 400 * certs.DAY):
-            print('Local CA rotation will be required; see certificate maintenance guide.', flush=True)
+            if os.environ.get('FLIGHTWALL_ROTATION_EXCHANGE') == '1':
+                print('Local CA nearing expiry; background rotation will retry until clients are ready.', flush=True)
+            else:
+                print('Local CA rotation will be required; see certificate maintenance guide.', flush=True)
 
 
 def main(argv=None):

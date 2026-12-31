@@ -45,6 +45,7 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
         self._rotation_base = None
         self._rotation_identity = RotationIdentity(hass, entry.entry_id, self.display_id)
         self._rotation_registered = False
+        self._rotation_identity_state = None
 
     async def _register_rotation_identity(self, status):
         """Register in the background using the already trusted connection."""
@@ -66,7 +67,11 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
                     ("reload_ok", "trusted_ca_sha256", "active_ca_sha256", "leaf_sha256")) or
                 self._entry.data != snapshot):
             return
-        registration = await self._rotation_identity.async_registration(roots[0])
+        try:
+            registration = await self._rotation_identity.async_registration(roots[0])
+        except (HomeAssistantError, OSError, ValueError):
+            self._rotation_identity_state = "unavailable"
+            raise
         fresh = await self.client.status(self.display_id)
         fresh_tls = fresh.get("tls") or {}
         if (fresh.get("epoch") != status.get("epoch") or
@@ -74,8 +79,15 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
                     ("reload_ok", "trusted_ca_sha256", "active_ca_sha256", "leaf_sha256")) or
                 self._entry.data != snapshot):
             return
-        self._rotation_registered = await self.client.rotation_submit(
-            self.display_id, "registration", registration)
+        pinned = await self.client.rotation_identity(self.display_id)
+        if pinned is None:
+            submitted = await self.client.rotation_submit(self.display_id, "registration", registration)
+            self._rotation_identity_state = "pending" if submitted else None
+        elif pinned != registration["public_key"]:
+            self._rotation_identity_state = "mismatch"
+        else:
+            self._rotation_identity_state = "registered"
+            self._rotation_registered = True
 
     async def _acknowledge_rotation(self, status, verified_leaf, verified_ca):
         if not verified_leaf or not verified_ca:
@@ -95,7 +107,17 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
                 return None
             return observation
 
-        evidence = await self._rotation_identity.async_sign(challenge, current)
+        try:
+            evidence = await self._rotation_identity.async_sign(challenge, current)
+        except (HomeAssistantError, OSError, ValueError):
+            self._rotation_identity_state = "unavailable"
+            raise
+        pinned = await self.client.rotation_identity(self.display_id)
+        if pinned != evidence["public_key"]:
+            self._rotation_identity_state = "mismatch" if pinned is not None else "pending"
+            return
+        self._rotation_identity_state = "registered"
+        self._rotation_registered = True
         await self.client.rotation_submit(self.display_id, "acknowledgment", {"challenge": challenge, **evidence})
 
     async def _adopt_retired_ca(self, status):
@@ -240,7 +262,8 @@ class FlightWallCoordinator(DataUpdateCoordinator[dict]):
             except (BridgeError, HomeAssistantError, OSError, ValueError):
                 _LOGGER.warning("FlightWall CA rotation acknowledgment deferred")
             return {**status, "ha_verified_bridge_leaf_sha256": verified_leaf,
-                    "ha_verified_active_ca_sha256": verified_active_ca}
+                    "ha_verified_active_ca_sha256": verified_active_ca,
+                    "ha_rotation_identity": self._rotation_identity_state}
         except BridgeAuthError as err:
             raise ConfigEntryAuthFailed("FlightWall bridge rejected credentials") from err
         except BridgeError as err:

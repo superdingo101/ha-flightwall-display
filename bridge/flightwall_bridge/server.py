@@ -191,10 +191,11 @@ async def _rotation_exchange(request: web.Request) -> web.Response:
     if (transport is None or transport.get_extra_info("ssl_object") is None or exchange is None):
         raise ControlError("not_available", 404)
     if request.method == "GET":
-        challenge = await asyncio.to_thread(exchange.challenge)
-        if challenge is None:
+        operation = exchange.identity if request.path.endswith('/identity') else exchange.challenge
+        value = await asyncio.to_thread(operation)
+        if value is None:
             raise ControlError("not_available", 404)
-        return web.json_response(challenge)
+        return web.json_response(value)
     name = request.match_info["message_type"]
     if name not in ("registration", "acknowledgment"):
         raise ControlError("unknown_operation", 404)
@@ -263,6 +264,7 @@ def make_apps(enrollment: Enrollment, state: DisplayState | None = None, *, tls_
     control.router.add_get(base, _status, allow_head=False)
     control.router.add_get(base + "/rotation/ca", _rotation_bundle, allow_head=False)
     control.router.add_get(base + "/rotation/challenge", _rotation_exchange, allow_head=False)
+    control.router.add_get(base + "/rotation/identity", _rotation_exchange, allow_head=False)
     control.router.add_put(base + "/rotation/{message_type}", _rotation_exchange)
     control.router.add_put(base + "/message", _mutate)
     control.router.add_delete(base + "/message", _mutate)

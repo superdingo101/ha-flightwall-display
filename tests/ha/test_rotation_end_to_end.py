@@ -18,6 +18,7 @@ import pytest_socket
 from flightwall_bridge.rotation_exchange import RotationExchange
 from flightwall_bridge.server import Enrollment, make_apps
 from flightwall_bridge.state import DisplayState
+from custom_components.flightwall_display.rotation_identity import RotationIdentity
 
 
 @pytest.fixture(autouse=True)
@@ -120,6 +121,14 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
             assert (mailbox / 'registration.json').is_file()
             assert await hass.async_add_executor_job(tick) == 'idle'
             assert (pki_dir / 'installation/ha-identity.pub').is_file()
+            coordinator = entry.runtime_data
+            original_identity = coordinator._rotation_identity
+            coordinator._rotation_identity = RotationIdentity(hass, uuid4().hex, enrollment.display_id)
+            await coordinator.async_refresh()
+            assert coordinator.data['ha_rotation_identity'] == 'mismatch'
+            coordinator._rotation_identity = original_identity
+            await coordinator.async_refresh()
+            assert coordinator.data['ha_rotation_identity'] == 'registered'
             bundle, roots = await hass.async_add_executor_job(setup_rotation)
             offered[0] = bundle
             tls['trusted_ca_sha256'] = roots

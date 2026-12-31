@@ -27,9 +27,9 @@ class RotationExchange:
                 info.st_gid != os.getegid() or stat.S_IMODE(info.st_mode) != 0o700):
             raise ValueError('invalid rotation mailbox')
 
-    def challenge(self):
+    def _published(self, path):
         try:
-            fd = os.open(self.challenge_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             return None
         try:
@@ -49,6 +49,12 @@ class RotationExchange:
             return value
         finally:
             os.close(fd)
+
+    def challenge(self):
+        return self._published(self.challenge_path)
+
+    def identity(self):
+        return self._published(self.challenge_path.with_name('rotation-identity.json'))
 
     def publish(self, name, payload):
         if name not in ('registration', 'acknowledgment') or type(payload) is not dict:
