@@ -122,9 +122,17 @@ class RotationIdentity:
             self._key = key
             return key
 
-    async def async_sign(self, challenge, observed):
-        """Sign only an exact verified observation; no switch is performed."""
-        payload = evidence_bytes(challenge, observed, self._display_id)
+    async def async_sign(self, challenge, current_observation):
+        """Sign only an exact current observation; no switch is performed.
+
+        The caller supplies a synchronous, HA-owned observation provider. It
+        must expose only freshly verified TLS/status evidence; this method
+        rechecks it after the potentially asynchronous identity-store write.
+        """
+        if not callable(current_observation):
+            raise ValueError("A current HA observation is required")
+        evidence_bytes(challenge, current_observation(), self._display_id)
         key = await self._load_key()
+        payload = evidence_bytes(challenge, current_observation(), self._display_id)
         public = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
         return {"public_key": _b64(public), "signature": _b64(key.sign(payload))}

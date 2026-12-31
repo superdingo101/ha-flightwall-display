@@ -39,8 +39,8 @@ async def test_identity_is_saved_once_and_signs_exact_observation(hass):
     challenge, observed = _fixture()
     entry_id = uuid4().hex
     identity = RotationIdentity(hass, entry_id, challenge["display_id"])
-    first, concurrent = await asyncio.gather(identity.async_sign(challenge, observed),
-                                             identity.async_sign(challenge, observed))
+    first, concurrent = await asyncio.gather(identity.async_sign(challenge, lambda: observed),
+                                             identity.async_sign(challenge, lambda: observed))
     assert first == concurrent
     public = Ed25519PublicKey.from_public_bytes(_decode(first["public_key"]))
     public.verify(_decode(first["signature"]), evidence_bytes(challenge, observed, challenge["display_id"]))
@@ -48,10 +48,10 @@ async def test_identity_is_saved_once_and_signs_exact_observation(hass):
         public.verify(_decode(first["signature"]), evidence_bytes(
             {**challenge, "nonce": "f" * 64}, observed, challenge["display_id"]))
     reloaded = RotationIdentity(hass, entry_id, challenge["display_id"])
-    assert await reloaded.async_sign(challenge, observed) == first
+    assert await reloaded.async_sign(challenge, lambda: observed) == first
     with patch.object(hass, "state", CoreState.stopping):
         with pytest.raises(ValueError, match="stopping"):
-            await identity.async_sign(challenge, observed)
+            await identity.async_sign(challenge, lambda: observed)
 
 
 async def test_identity_refuses_silent_write_failure_or_replacement(hass):
@@ -60,15 +60,15 @@ async def test_identity_refuses_silent_write_failure_or_replacement(hass):
     identity = RotationIdentity(hass, entry_id, challenge["display_id"])
     with patch.object(identity._store, "_async_write_data", side_effect=WriteError("simulated")):
         with pytest.raises(ValueError, match="not saved"):
-            await identity.async_sign(challenge, observed)
-    proof = await identity.async_sign(challenge, observed)
+            await identity.async_sign(challenge, lambda: observed)
+    proof = await identity.async_sign(challenge, lambda: observed)
     saved = await identity._store.async_load()
     foreign, foreign_observed = _fixture()
     other = RotationIdentity(hass, entry_id, foreign["display_id"])
     with pytest.raises(ValueError, match="another enrollment"):
-        await other.async_sign(foreign, foreign_observed)
+        await other.async_sign(foreign, lambda: foreign_observed)
     assert await identity._store.async_load() == saved
-    assert await RotationIdentity(hass, entry_id, challenge["display_id"]).async_sign(challenge, observed) == proof
+    assert await RotationIdentity(hass, entry_id, challenge["display_id"]).async_sign(challenge, lambda: observed) == proof
 
 
 async def test_corrupt_saved_identity_is_not_replaced(hass):
@@ -78,8 +78,25 @@ async def test_corrupt_saved_identity_is_not_replaced(hass):
     corrupt = {"display_id": challenge["display_id"], "private_key": "invalid"}
     await identity._store.async_save(corrupt)
     with pytest.raises(ValueError, match="Invalid stored"):
-        await identity.async_sign(challenge, observed)
+        await identity.async_sign(challenge, lambda: observed)
     assert await identity._store.async_load() == corrupt
+
+
+async def test_observation_is_rechecked_after_identity_storage(hass):
+    challenge, observed = _fixture()
+    identity = RotationIdentity(hass, uuid4().hex, challenge["display_id"])
+    original_save = identity._store.async_save
+
+    async def save_then_change(record):
+        await original_save(record)
+        observed["bridge_epoch"] = str(uuid4())
+
+    with patch.object(identity._store, "async_save", side_effect=save_then_change):
+        with pytest.raises(ValueError, match="mismatched"):
+            await identity.async_sign(challenge, lambda: observed)
+    observed["bridge_epoch"] = challenge["bridge_epoch"]
+    proof = await identity.async_sign(challenge, lambda: observed)
+    assert set(proof) == {"public_key", "signature"}
 
 
 async def test_ha_signature_verifies_in_offline_certificate_service(hass, tmp_path, monkeypatch):
@@ -88,7 +105,7 @@ async def test_ha_signature_verifies_in_offline_certificate_service(hass, tmp_pa
 
     challenge, observed = _fixture()
     identity = RotationIdentity(hass, uuid4().hex, challenge["display_id"])
-    signed = await identity.async_sign(challenge, observed)
+    signed = await identity.async_sign(challenge, lambda: observed)
     request = {key: value for key, value in challenge.items()
                if key not in {"purpose", "phase", "bridge_epoch"}}
     pki_dir, state_dir = tmp_path / "pki", tmp_path / "state"
