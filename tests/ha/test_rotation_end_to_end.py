@@ -154,6 +154,19 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
             assert not (mailbox / 'acknowledgment.json').exists()
             saved_trust.write_bytes(saved_bytes)
             saved_trust.chmod(0o600)
+            original_sign = entry.runtime_data._rotation_identity.async_sign
+
+            async def sign_then_lose_trust(*args):
+                result = await original_sign(*args)
+                saved_trust.unlink()
+                return result
+
+            with patch.object(entry.runtime_data._rotation_identity, 'async_sign', side_effect=sign_then_lose_trust):
+                await entry.runtime_data.async_refresh()
+            assert entry.runtime_data.data['ha_rotation_identity'] == 'unavailable'
+            assert not (mailbox / 'acknowledgment.json').exists()
+            saved_trust.write_bytes(saved_bytes)
+            saved_trust.chmod(0o600)
             await entry.runtime_data.async_refresh()
             assert await hass.async_add_executor_job(tick) == 'switched'
             active[0] = await hass.async_add_executor_job(server_context)
