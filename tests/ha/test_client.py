@@ -400,7 +400,25 @@ async def test_automatic_overlap_is_saved_before_use_and_survives_reload(hass, t
         tls.update(trusted_ca_sha256=[new_fingerprint], active_ca_sha256=new_fingerprint,
                    leaf_sha256=hashlib.sha256(ssl.PEM_cert_to_DER_cert(next_cert.read_text())).hexdigest())
         # A status claim alone cannot retire the CA while the old leaf is active.
-        await entry.runtime_data.async_refresh()
+        loop = asyncio.get_running_loop()
+        original_handler = loop.get_exception_handler()
+        expected_resets = []
+
+        def expected_tls_rejection(current_loop, details):
+            if (details.get("message") == "Error on transport creation for incoming connection" and
+                    isinstance(details.get("exception"), ConnectionResetError)):
+                expected_resets.append(details["exception"])
+            elif original_handler is not None:
+                original_handler(current_loop, details)
+            else:
+                current_loop.default_exception_handler(details)
+
+        loop.set_exception_handler(expected_tls_rejection)
+        try:
+            await entry.runtime_data.async_refresh()
+            await asyncio.sleep(0.05)
+        finally:
+            loop.set_exception_handler(original_handler)
         assert entry.runtime_data.trusted_ca_sha256 == roots
         assert entry.data["ca_certificate"] == old
         active_context[0] = next_context

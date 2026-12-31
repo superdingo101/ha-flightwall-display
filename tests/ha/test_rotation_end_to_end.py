@@ -1,0 +1,157 @@
+"""Exercise automatic CA handoff through real HA, HTTPS and private volumes."""
+from __future__ import annotations
+
+from contextlib import ExitStack
+import hashlib
+import os
+from pathlib import Path
+import ssl
+from unittest.mock import patch
+from uuid import uuid4
+
+from aiohttp.test_utils import TestServer
+from homeassistant.config_entries import SOURCE_USER
+from homeassistant.data_entry_flow import FlowResultType
+import pytest
+import pytest_socket
+
+from flightwall_bridge.rotation_exchange import RotationExchange
+from flightwall_bridge.server import Enrollment, make_apps
+from flightwall_bridge.state import DisplayState
+
+
+@pytest.fixture(autouse=True)
+def local_sockets_only():
+    pytest_socket.enable_socket()
+    pytest_socket.socket_allow_hosts(['127.0.0.1'], allow_unix_socket=True)
+
+
+@pytest.fixture
+def hass_storage():
+    """Use actual durable storage for the HA identity and CA overlap."""
+    return {}
+
+
+async def test_automatic_rotation_from_existing_enrollment_through_retirement(hass, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'deploy'))
+    import compose_pki as pki
+    import certificates as certs
+    import stage
+    import flightwall_trust
+    from routing import attestation
+
+    paths = [tmp_path / name for name in ('pki', 'bridge', 'routing', 'state')]
+    pki_dir, bridge, routing, state_dir = paths
+    for path in paths:
+        path.mkdir(mode=0o700)
+    mailbox = tmp_path / 'exchange'
+    mailbox.mkdir(mode=0o700)
+    network = {'interface': 'test0', 'device': '10.99.0.42', 'listener': '10.99.0.1',
+               'control': '127.0.0.1', 'device_port': 18080, 'control_port': 18081}
+    uid = os.getuid()
+    private_ip = stage.private_ip
+    with ExitStack() as stack:
+        for obj, name in ((pki, 'ROOT_UID'), (stage, 'BRIDGE_UID'), (certs, 'ROOT_UID'),
+                          (certs, 'BRIDGE_UID'), (attestation, 'ROOT_UID')):
+            stack.enter_context(patch.object(obj, name, uid))
+        stack.enter_context(patch.object(stage, 'private_ip', side_effect=lambda ip:
+                                         ip if ip == '127.0.0.1' else private_ip(ip)))
+
+        def setup():
+            pki.reconcile(*paths, network, 'Synthetic display')
+            pki.initialize_rotation_exchange(mailbox)
+            stage.write(state_dir / 'owner-id', b'a' * 32, 0o600)
+            return stage.strict_json((pki_dir / 'installation/identity.json').read_bytes())
+
+        installation = await hass.async_add_executor_job(setup)
+        exchange = RotationExchange(mailbox, bridge / 'rotation-challenge.json', root_uid=uid)
+        enrollment = Enrollment(installation['display_id'], 'Synthetic display', '127.0.0.1', installation['token'])
+        state = DisplayState()
+        old_ca = (bridge / 'ca.pem').read_text()
+        old_hash = hashlib.sha256(ssl.PEM_cert_to_DER_cert(old_ca)).hexdigest()
+        leaf = (bridge / 'tls/cert.pem').read_text()
+        tls = {'reload_ok': True, 'trusted_ca_sha256': [old_hash], 'active_ca_sha256': old_hash,
+               'leaf_sha256': hashlib.sha256(ssl.PEM_cert_to_DER_cert(leaf)).hexdigest(),
+               'leaf_expires_at': 1900000000, 'ca_expires_at': 1900000000}
+        offered = [None]
+
+        def server_context():
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(bridge / 'tls/cert.pem', bridge / 'tls/key.pem')
+            return context
+
+        original_context = await hass.async_add_executor_job(server_context)
+        active = [original_context]
+        original_context.set_servername_callback(lambda sock, _name, _initial: setattr(sock, 'context', active[0]))
+        control, _ = make_apps(enrollment, state, tls_status=lambda: tls,
+                               tls_rotation_bundle=lambda: offered[0], rotation_exchange=exchange)
+        server = TestServer(control)
+        await server.start_server(ssl=original_context)
+        boot, clock = str(uuid4()), [10_000_000_000]
+
+        def tick():
+            with pki.locked(pki_dir):
+                return pki.rotation_tick(*paths, mailbox, network, boot_id=boot, now=clock[0])
+
+        def setup_rotation():
+            with pki.locked(pki_dir):
+                pki.prepare_rotation(pki_dir, bridge, routing, network)
+                pki.install_rotation_overlap(pki_dir, bridge, routing, network)
+            bundle = (bridge / 'ca.pem').read_text()
+            certs_pem, context = flightwall_trust.contexts(bundle.encode())
+            roots = sorted(hashlib.sha256(ssl.PEM_cert_to_DER_cert(item)).hexdigest() for item in certs_pem)
+            return bundle, roots
+
+        def controller_receipt():
+            leaf_der = stage.openssl('x509', '-in', bridge / 'tls/cert.pem', '-outform', 'DER')
+            context = flightwall_trust.combined_context((routing / 'ca.pem').read_bytes())
+            reporter = attestation.RotationAttestor(state_dir, enrollment.display_id, boot_id=boot,
+                                                    clock=lambda: clock[0])
+            reporter.observe({'id': enrollment.display_id, 'epoch': state.epoch, 'tls': tls}, context, leaf_der)
+
+        try:
+            result = await hass.config_entries.flow.async_init('flightwall_display', context={'source': SOURCE_USER})
+            result = await hass.config_entries.flow.async_configure(result['flow_id'], {
+                'endpoint': str(server.make_url('/')), 'token': installation['token'], 'ca_certificate': old_ca})
+            assert result['type'] == FlowResultType.CREATE_ENTRY
+            await hass.async_block_till_done()
+            entry = result['result']
+            await entry.runtime_data.async_refresh()
+            assert (mailbox / 'registration.json').is_file()
+            assert await hass.async_add_executor_job(tick) == 'idle'
+            assert (pki_dir / 'installation/ha-identity.pub').is_file()
+            bundle, roots = await hass.async_add_executor_job(setup_rotation)
+            offered[0] = bundle
+            tls['trusted_ca_sha256'] = roots
+            await entry.runtime_data.async_refresh()
+            assert entry.runtime_data.trusted_ca_sha256 == roots
+            assert await hass.async_add_executor_job(tick) == 'awaiting_controller'
+            clock[0] += 1
+            await hass.async_add_executor_job(controller_receipt)
+            assert await hass.async_add_executor_job(tick) == 'awaiting_home_assistant'
+            await entry.runtime_data.async_refresh()
+            assert await hass.async_add_executor_job(tick) == 'switched'
+            active[0] = await hass.async_add_executor_job(server_context)
+            new_ca = (pki_dir / 'rotation-candidate/ca.pem').read_text()
+            new_hash = hashlib.sha256(ssl.PEM_cert_to_DER_cert(new_ca)).hexdigest()
+            new_leaf = (bridge / 'tls/cert.pem').read_text()
+            tls.update(active_ca_sha256=new_hash,
+                       leaf_sha256=hashlib.sha256(ssl.PEM_cert_to_DER_cert(new_leaf)).hexdigest())
+            clock[0] += 1
+            assert await hass.async_add_executor_job(tick) == 'awaiting_controller'
+            clock[0] += 1
+            await hass.async_add_executor_job(controller_receipt)
+            assert await hass.async_add_executor_job(tick) == 'awaiting_home_assistant'
+            await entry.runtime_data.async_refresh()
+            assert await hass.async_add_executor_job(tick) == 'retired'
+            tls['trusted_ca_sha256'] = [new_hash]
+            offered[0] = None
+            await entry.runtime_data.async_refresh()
+            await hass.async_block_till_done()
+            assert entry.runtime_data.trusted_ca_sha256 == [new_hash]
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await hass.async_block_till_done()
+            assert entry.runtime_data.trusted_ca_sha256 == [new_hash]
+            assert not (pki_dir / 'rotation-candidate').exists()
+        finally:
+            await server.close()

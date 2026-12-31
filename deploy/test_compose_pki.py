@@ -1317,55 +1317,55 @@ class ComposePkiTests(unittest.TestCase):
                 self.assertNotEqual(replacement['nonce'], request['nonce'])
                 with self.assertRaises(ValueError):
                     pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
-                                                   now=now + 7_000_000_001)
-            reporter.clock = lambda: now + 8_000_000_000
+                                                   now=now + 17_000_000_001)
+            reporter.clock = lambda: now + 18_000_000_000
             reporter.observe(status, context, leaf_der)
             with pki.locked(self.pki):
                 self.assertEqual(pki.verify_rotation_controller(
-                    *self.paths, self.network, boot_id=boot, now=now + 8_000_000_001)['nonce'],
+                    *self.paths, self.network, boot_id=boot, now=now + 18_000_000_001)['nonce'],
                     replacement['nonce'])
                 candidate_ca = pki._certificate_sha256(self.pki / 'rotation-candidate/ca.pem')
                 for confirmed, aligned in (('0' * 64, True), (candidate_ca, False)):
                     with self.subTest(confirmed=confirmed, aligned=aligned), self.assertRaises(ValueError):
                         pki.operator_confirmed_rotation_switch(*self.paths, self.network,
                             ha_confirmed_ca=confirmed, ha_trust_aligned=aligned,
-                            boot_id=boot, now=now + 8_000_000_001)
+                            boot_id=boot, now=now + 18_000_000_001)
                 with patch.object(pki, 'switch_rotation_leaf', side_effect=OSError):
                     with self.assertRaises(OSError):
                         pki.operator_confirmed_rotation_switch(*self.paths, self.network,
                             ha_confirmed_ca=candidate_ca, ha_trust_aligned=True,
-                            boot_id=boot, now=now + 8_000_000_001)
+                            boot_id=boot, now=now + 18_000_000_001)
                 with self.assertRaises(ValueError):
                     pki.operator_confirmed_rotation_switch(*self.paths, self.network,
                         ha_confirmed_ca=candidate_ca, ha_trust_aligned=True,
-                        boot_id=boot, now=now + 8_000_000_002)
+                        boot_id=boot, now=now + 18_000_000_002)
                 third = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
-                                                     now=now + 8_000_000_003)
+                                                     now=now + 18_000_000_003)
                 self.assertNotEqual(third['nonce'], replacement['nonce'])
-            reporter.clock = lambda: now + 9_000_000_000
+            reporter.clock = lambda: now + 19_000_000_000
             reporter.observe(status, context, leaf_der)
             with pki.locked(self.pki):
                 pki.operator_confirmed_rotation_switch(*self.paths, self.network,
                     ha_confirmed_ca=candidate_ca, ha_trust_aligned=True,
-                    boot_id=boot, now=now + 9_000_000_001)
+                    boot_id=boot, now=now + 19_000_000_001)
                 self.assertEqual((self.bridge / 'tls/cert.pem').read_bytes(),
                                  (self.pki / 'rotation-candidate/cert.pem').read_bytes())
                 post = pki.issue_rotation_challenge(*self.paths, self.network, boot_id=boot,
-                                                     now=now + 10_000_000_000,
+                                                     now=now + 20_000_000_000,
                                                      after_switch=True)
                 self.assertNotEqual(post['nonce'], third['nonce'])
                 self.assertEqual(post['active_ca_sha256'], candidate_ca)
                 with self.assertRaises(ValueError):
                     pki.verify_rotation_controller(*self.paths, self.network, boot_id=boot,
-                                                   now=now + 10_000_000_001,
+                                                   now=now + 20_000_000_001,
                                                    after_switch=True)
-            reporter.clock = lambda: now + 11_000_000_000
+            reporter.clock = lambda: now + 21_000_000_000
             status['tls']['active_ca_sha256'] = candidate_ca
             replacement_der = stage.openssl('x509', '-in', self.bridge / 'tls/cert.pem', '-outform', 'DER')
             reporter.observe(status, context, replacement_der)
             with pki.locked(self.pki):
                 self.assertEqual(pki.verify_rotation_controller(
-                    *self.paths, self.network, boot_id=boot, now=now + 11_000_000_001,
+                    *self.paths, self.network, boot_id=boot, now=now + 21_000_000_001,
                     after_switch=True)['nonce'], post['nonce'])
                 pki.abort_rotation_leaf_switch(self.pki, self.bridge, self.routing, self.network)
                 pki.discard_aborted_rotation(self.pki, self.bridge, self.routing, self.network)
