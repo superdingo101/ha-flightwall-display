@@ -99,10 +99,10 @@ class RotationIdentity:
 
     async def _load_key(self):
         async with self._lock:
-            if self._key is not None:
-                return self._key
             if self._hass.state is CoreState.stopping:
                 raise ValueError("HA is stopping")
+            if self._key is not None:
+                return self._key
             saved = await self._store.async_load()
             if saved is None:
                 raw = Ed25519PrivateKey.generate().private_bytes(

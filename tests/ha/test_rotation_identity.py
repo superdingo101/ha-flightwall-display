@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from homeassistant.core import CoreState
 from homeassistant.util.file import WriteError
 
 from custom_components.flightwall_display.rotation_identity import RotationIdentity, evidence_bytes
@@ -48,6 +49,9 @@ async def test_identity_is_saved_once_and_signs_exact_observation(hass):
             {**challenge, "nonce": "f" * 64}, observed, challenge["display_id"]))
     reloaded = RotationIdentity(hass, entry_id, challenge["display_id"])
     assert await reloaded.async_sign(challenge, observed) == first
+    with patch.object(hass, "state", CoreState.stopping):
+        with pytest.raises(ValueError, match="stopping"):
+            await identity.async_sign(challenge, observed)
 
 
 async def test_identity_refuses_silent_write_failure_or_replacement(hass):
