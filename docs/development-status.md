@@ -77,6 +77,23 @@ Published candidate source `2c62a955fcb1536ac186e5b2959105f83b39ca15` was exerci
 
 [PR #42](https://github.com/superdingo101/ha-flightwall-display/pull/42) promoted the accepted release metadata. Its reviewed head `d6be475d46831de446f13283cdaf8d25681ab733` was squash-merged as `6b3cfe1f0bbb0ad34f4c9c8290fdb93e2d8b6728`; main [repository validation](https://github.com/superdingo101/ha-flightwall-display/actions/runs/53100181263), [companion images](https://github.com/superdingo101/ha-flightwall-display/actions/runs/53100181296) and [lab acceptance](https://github.com/superdingo101/ha-flightwall-display/actions/runs/53100181309) passed at that commit. Compared with the physically tested RC1 source, the only runtime source change at this checkpoint was the integration manifest version; additional changes were tests and documentation. This is not proof of a stable tagged-image publication. Verify final source and published packages separately using the [release checklist](releasing.md).
 
+## v0.2.0 shipped-version owner acceptance
+
+The stable [v0.2.0 release](https://github.com/superdingo101/ha-flightwall-display/releases/tag/v0.2.0)
+points to `1b4823ac058f667208745013df268cf79a0b59dc`. The published [tag validation](https://github.com/superdingo101/ha-flightwall-display/actions/runs/53162203792)
+and [companion image build](https://github.com/superdingo101/ha-flightwall-display/actions/runs/53162203808)
+passed. Both architecture manifests and image layers were independently
+checked against their published digests.
+
+After the in-place stable upgrade, the owner confirmed these five smoke
+checks on the existing deployment: TLS health, registered HA rotation
+identity, aligned CA trust, a short displayed message, and return to ordinary
+flights after expiry. See [#2](https://github.com/superdingo101/ha-flightwall-display/issues/2)
+and [#15](https://github.com/superdingo101/ha-flightwall-display/issues/15).
+These are owner confirmations, not captured command output or a forced live
+CA rotation. The previous acceptance evidence remains valid; no additional
+physical tests were requested.
+
 ## Remaining work
 
 - Prioritize ordinary home-Wi-Fi support in [#39](https://github.com/superdingo101/ha-flightwall-display/issues/39); current gateway requirements are unchanged.

@@ -38,7 +38,7 @@ class SettingsTests(unittest.TestCase):
                         dict(destinations=['192.168.1.1']), dict(destinations=['224.0.0.1']),
                         dict(destinations=['93.184.216.34'] * 2), dict(destinations=['0.0.0.0/0']),
                         dict(device_port=80), dict(control_port=True), dict(control='8.8.8.8'),
-                        dict(ca_file='relative.pem'), dict(extra=True)):
+                        dict(ca_file='relative.pem'), dict(extra=True), dict(device_mac='02:00:00:00:00:01')):
             with self.subTest(changes=changes), self.assertRaises((ValueError, TypeError)):
                 self.load(**changes)
 

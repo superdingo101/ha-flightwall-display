@@ -132,3 +132,40 @@ The [initial research decision in #39](https://github.com/superdingo101/ha-fligh
 Two candidate paths are a Linux router already forwarding the device's traffic on ordinary Wi-Fi, or an explicitly assigned alternate gateway for only the display. A powered-off alternate gateway cannot forward traffic, even when the diversion lease itself fails open. Do not recommend household router firmware replacement, competing DHCP servers, or a global route change as a routine installation.
 
 Before any physical trial, require isolated tests for shared-ingress MAC and IPv4 binding, mismatched peers, a second unaffected client, direct L2 ingress, explicit same-LAN control, idle/clear/expiry/failure, ordinary HTTPS and unrelated traffic, and exact ownership/cleanup. Retain all destination and independent lease restrictions. Document forwarding, reverse path and recovery dependencies. A topology migration must preserve enrollment, identity and CA trust; never hand-edit volume JSON. The current dedicated gateway topology stays supported. An owner trial requires compatible, single-client routing or DHCP policy and an approved recovery plan.
+
+### Shared-ingress packet-scope laboratory
+
+The first v0.3.0 experiment is deliberately **not an installer or new
+supported topology**. The production configuration loader cannot select the
+shared-ingress lab lease, and it is not copied into the routing image. The dedicated-access-point routing rules remain
+unchanged.
+
+The isolated CI harness constructs two Ethernet clients on one Linux bridge
+and a separate upstream namespace reached through that bridge's gateway.
+It assigns only invented endpoints, uses local stand-in servers, and makes
+no vendor connections. It checks actual forwarding in addition to NAT:
+both IPv4 and ingress Ethernet source MAC must match; the alternate peer,
+a mismatched IP/MAC, unrelated targets, direct same-subnet traffic, and
+actual certificate-verified HTTPS should remain unaffected. Control traffic
+has a separate port; direct access to the plaintext listener is blocked,
+even from the enrolled address. An input guard permits only the scoped
+DNAT flow whose original TCP port is 80 and whose original destination is
+still actively leased. The filter does not act as a general firewall or
+replace the administrator's existing policy.
+
+The same finite destination leases are used for target replacement, clear
+(including an empty DNS snapshot), expiry and controller SIGKILL. The guard
+remains after controller death; only the timed diversion expires. A shared
+lease can cut off an existing diverted connection on expiry; as before,
+native routing recovery is about **new** connections. The lab stops its
+listener before removing the guard and checks that an unrelated table
+survives. A MAC and IP pair is not authentication: impersonation by another
+LAN peer capable of spoofing both is outside this proof.
+
+No physical Wi-Fi or router acceptance is implied. A supported mode still
+needs persistent ownership/restart reconciliation, an IPv4-only and
+appropriately firewalled listener lifecycle (including other locally
+assigned addresses and possible IPv6 exposure), verification of the actual
+forward/reverse path and router behavior, safe migration and rollback
+preserving enrollment and trust, and a scoped physical trial. The alternate
+gateway itself must remain available for native forwarding.
