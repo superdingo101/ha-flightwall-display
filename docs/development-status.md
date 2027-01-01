@@ -68,11 +68,20 @@ During an overnight run the controller intermittently reported hostname scope un
 
 The owner reported upgrading from rc.2 to v0.1.0 and subsequently observing a Home Assistant message and normal flights. Installation output and image digests were not captured. The owner also visually verified an HA toggle helper driving ON, OFF, and ON messages, followed by expiry and return to flights. This is evidence from one setup, not verification of all templates or a rollback test.
 
+## v0.2.0-rc.1 acceptance
+
+Published candidate source `2c62a955fcb1536ac186e5b2959105f83b39ca15` was exercised on the owner's ARM64 gateway and existing physical Mini. All three candidate images were pulled and verified for architecture, digest and source. The owner confirmed an in-place v0.1.0 Compose upgrade and matching HA integration upgrade with the existing enrollment in disposable HA; production HA was unchanged. Custom heading, lowercase conversion and expiry back to flights passed. With routing stopped for 40 seconds, a 10-second message appeared after routing restarted; when cleared before routing restarted in a separate 50-second test, it did not appear. The TLS health diagnostic was Healthy with `ha_bridge_ca_trust_aligned: true` and `ha_rotation_identity: registered`. The live five-year CA was not forced to rotate. Observations were visual/owner reported, not exact screen timing measurements.
+
+- [#40](https://github.com/superdingo101/ha-flightwall-display/pull/40): isolated full Compose/HA CA handoff and retirement with actual routing controller and synthetic TLS traffic on amd64 and arm64. Candidate preparation was explicit; automated progression performed the transition. Active message revision/deadline retained. No physical device or live CA was involved.
+- [#41](https://github.com/superdingo101/ha-flightwall-display/pull/41): isolated published-image companion upgrade and pre-rotation rollback on amd64 and arm64 retaining enrollment, HA entry, CA and routing ownership. Candidate HA integration remained loaded throughout; actual prior-version HA code downgrade and post-rotation downgrade are not established.
+- All three main workflows passed after these acceptance PRs; the changes from the published RC1 source to that reviewed main head were tests only. See [#15](https://github.com/superdingo101/ha-flightwall-display/issues/15), [#24](https://github.com/superdingo101/ha-flightwall-display/issues/24), and [#28](https://github.com/superdingo101/ha-flightwall-display/issues/28) for the evidence trail.
+
 ## Remaining work
 
-- Investigate the intermittent hostname warnings without assuming a cable or resolver cause.
-- Document and implement a supported CA rotation/trust-update procedure before CA expiry.
-- Verify coordinated rollback when a compatible next version exists; do not downgrade rc.2 volumes to the different rc.1 architecture.
+- Prioritize ordinary home-Wi-Fi support in [#39](https://github.com/superdingo101/ha-flightwall-display/issues/39); current gateway requirements are unchanged.
+- Investigate intermittent hostname warnings without assuming a cable or resolver cause.
+- Collect operational experience with naturally scheduled CA rotation; do not force rotation on a working owner deployment for routine acceptance.
+- Do not downgrade once rotation starts or if trust state is uncertain; HA integration downgrade and physical rollback remain unverified.
 - Collect longer-term and independent installation evidence; test actual device/gateway reboot only with an owner recovery plan.
 - User backup tooling is outside this project. Document volume contents, security and preservation without claiming a tested restore procedure.
 

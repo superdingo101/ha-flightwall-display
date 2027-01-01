@@ -1,12 +1,14 @@
 # Automatic local CA rotation
 
-This page describes releases that include automatic CA rotation. FlightWall Display v0.1.0 does not include it; follow that release's [installation guide](compose-install.md) for its certificate behavior.
+Automatic CA rotation is included in v0.2.0. FlightWall Display v0.1.0 does not include it; follow that release's [installation guide](https://github.com/superdingo101/ha-flightwall-display/blob/v0.1.0/docs/compose-install.md) for its certificate behavior.
 
 The Compose certificate service manages the local CA in the background. When its certificate approaches expiration, the service prepares a replacement, offers an overlapping trust bundle, and waits for Home Assistant and the routing controller to verify the intended transition. It switches the bridge certificate only after those checks. It then waits for both clients to confirm the new certificate before retiring the old CA. Home Assistant updates its saved bridge trust after verifying the new CA. Normal operation does not require a rotation command or a new certificate to be pasted into Home Assistant.
 
 If Home Assistant or the routing controller is unavailable, the service retains the working trust and retries. If the old CA cannot support a full-year server certificate, the service can renew the server certificate for a shorter period that ends before the CA expires. A long outage that continues until the old certificate expires can still interrupt access. Native flight routing remains independent of Home Assistant message delivery. Certificate-service logs report rotation progress without printing credentials or private keys.
 
 The integration's TLS health diagnostic includes `ha_rotation_identity`: `pending` means registration is waiting for the certificate service, `registered` means the existing identity matches, and `mismatch` means the saved HA identity does not match the pinned identity; `unavailable` means the required saved identity or overlapping trust could not be verified. Rotation cannot safely proceed in either case. A mismatch can occur after an HA configuration is lost or restored independently of the companion volumes. The service will not silently replace a previously registered identity. Resolve the underlying installation or restore the matching configuration rather than deleting credentials. Users manage their own backups.
+
+Check the TLS health diagnostic in HA after setup: Healthy, `ha_rotation_identity: registered`, and `ha_bridge_ca_trust_aligned: true` indicate successful registration and aligned trust at that time. Do not downgrade once candidate preparation or a trust transition has started; keep the matching versions running and inspect sanitized logs if a phase stalls.
 
 ## Trust and scope
 

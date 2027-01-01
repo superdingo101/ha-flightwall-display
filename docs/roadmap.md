@@ -1,6 +1,6 @@
 # FlightWall Display — implementation and release roadmap
 
-> **Current status:** rc.2 is an early-access prerelease. Fresh and migrated Compose installations and the initial message lifecycle were physically tested on one FlightWall Mini. See [development status](development-status.md) for evidence and limitations. The milestone descriptions below are forward-looking; the tracker in [issue #2](https://github.com/superdingo101/ha-flightwall-display/issues/2) records progress. Hardware research continues in [#1](https://github.com/superdingo101/ha-flightwall-display/issues/1).
+> **Current status:** v0.2.0 builds on successful v0.2.0-rc.1 owner acceptance. Custom headings, bounded first-poll delivery, pending cancellation and background CA registration are verified on one FlightWall Mini; full rotation and pre-rotation companion rollback passed in isolated CI. The dedicated gateway requirement remains. Ordinary home-Wi-Fi support is a leading v0.3.0 priority ([#39](https://github.com/superdingo101/ha-flightwall-display/issues/39)). See [development status](development-status.md) for evidence and limitations; the [issue #2 roadmap](https://github.com/superdingo101/ha-flightwall-display/issues/2) tracks broader milestones and [#1](https://github.com/superdingo101/ha-flightwall-display/issues/1) tracks hardware research.
 
 ## 1. Product vision and boundaries
 
