@@ -11,7 +11,7 @@ FlightWall Display relies on observed stock-device behavior. The following evide
 | Home Assistant 2026.7.4 and 2026.12.3 | Automated HA/loopback bridge tests in CI. | Automated tests do not verify a physical display. |
 | Linux amd64 and arm64 images | CI builds both architectures and exercises automatic CA transition and published v0.1.0 → v0.2.0-rc.1 upgrade/rollback before rotation in isolated environments. | Physical acceptance so far is arm64 only. |
 
-For v0.2.0 use matching companion and HA releases. Automated HA tests cover 2026.7.4 and 2026.12.3; other version support is not established. The display's network traffic must pass through a compatible gateway for local messages. A Wi-Fi hotspot is one way to provide that path, not a claim that every other topology is supported. The companion does not configure Wi-Fi, routing, DHCP, forwarding or firewall policy for you.
+For v0.2.0 use matching companion and HA releases. Automated HA tests cover 2026.7.4 and 2026.12.3; these are tested versions rather than a guaranteed minimum/version range. Marketplace catalog admission and Marketplace/HACS installation acceptance are not established. Other version support is not established. The display's network traffic must pass through a compatible gateway for local messages. A Wi-Fi hotspot is one way to provide that path, not a claim that every other topology is supported. The companion does not configure Wi-Fi, routing, DHCP, forwarding or firewall policy for you.
 
 ## Reporting a result
 

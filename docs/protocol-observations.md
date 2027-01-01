@@ -2,6 +2,8 @@
 
 Status: experimental, one owner-authorized Mini with stock firmware; not a supported public vendor API. Evidence is dated 2026-12-26. No production payloads, device identifiers, credentials, private locations, vendor assets, or photographs from a private home are included. Tested device: FlightWall Mini, stock firmware 4.2.6, mobile app 5.2.0 (owner-confirmed System screen). Other model/firmware/app combinations and further acceptance tests remain outstanding.
 
+> Historical protocol experiments, not installation instructions. Later owner acceptance established the supported two full-width message rows, optional heading, dynamic lifecycle, HA toggle example and on-demand native flight recovery on a dedicated gateway. See [development status](development-status.md).
+
 ## Physical rendering
 
 | Slot in tested No Logo layout | Source | Verified output / constraint |
@@ -141,9 +143,9 @@ All three photographed screens had the intended fixed title and no logo. One con
 ## Still open
 
 - Cold start without ordinary vendor connectivity, factory provisioning, and the cause of the approximately two-minute reconnection interval remain unknown. The configured device cold-started successfully with local-only generated responses on the flight path, while other normal connectivity remained available.
-- Minimal field requirements, field-specific bounds, unsupported values, repeated updates, expiry, ordering beyond the tested synthetic sequence, live-feed mixing and real-flight restoration.
-- Logo selection and user-authored graphics (including permitted rendering of local MDI icons), layout read/apply/restore, hybrid row/slot mappings beyond the verified destination row, live HA entity delivery, and configurable mixed rotation.
-- Secure, explicitly authorized production network enrollment and bridge control interface; the temporary test setup is not a general installation method.
-- Hardware/firmware compatibility and real HA integration acceptance.
+- Minimal field requirements and broader field-specific bounds, unsupported values, ordering beyond the tested synthetic sequence, and genuine live-feed mixing. The scoped message lifecycle and native recovery were subsequently accepted.
+- Logo selection and user-authored graphics (including permitted rendering of local MDI icons), layout read/apply/restore, hybrid row/slot mappings beyond the verified destination row, additional entity types/templates beyond the observed HA toggle, and configurable mixed rotation.
+- Broader network enrollment, including ordinary home Wi-Fi; the dedicated-gateway Compose install has scoped acceptance, and the temporary experiments above are not installation methods.
+- Additional hardware, firmware, HA versions and independent installations.
 
 No claim that `ch` is optional for every firmware/session, that the display is completely cloud-independent, or that any unverified capabilities are supported. Complete [issue #1](https://github.com/superdingo101/ha-flightwall-display/issues/1) and follow the [roadmap](roadmap.md).

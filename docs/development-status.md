@@ -1,9 +1,6 @@
 # Development baseline and acceptance evidence
 
-This checkpoint consolidates laboratory PRs #4, #5, #7–#14, #16–#20 into
-one reviewed development line, tracked by [#15](https://github.com/superdingo101/ha-flightwall-display/issues/15).
-It does not close the [milestone roadmap](roadmap.md), publish a release or
-authorize a permanent installation. No vendor service is proxied or
+This is the evidence register for v0.2.0. Earlier laboratory PRs #4, #5, #7–#14 and #16–#20 were consolidated into one reviewed line, tracked by [#15](https://github.com/superdingo101/ha-flightwall-display/issues/15). An early-version release does not close the [v1.0 roadmap](roadmap.md) or establish broad compatibility. No vendor service is proxied or
 impersonated outside the owner-authorized dedicated display path; ordinary
 flight requests go directly to the original service when idle. The
 integration does not administer the gateway.
@@ -13,11 +10,11 @@ integration does not administer the gateway.
 - Fixed, manually selected stock No Logo profile on the tested FlightWall
   Mini 4.2.6/app 5.2.0. HA actions accept ASCII letters, digits and spaces,
   normalize lowercase to uppercase, and enforce up to 20 characters on
-  each of two message rows. The optional second row uses a single space
+  each of two message rows and an optional heading of up to 14 characters (default HOME ASSISTANT). The optional second row uses a single space
   on the wire when blank. No firmware changes, layout switching, custom
   graphics/colors, or live flight/HA mixing.
 - Authenticated, normally verified local HTTPS control; monotonic message
-  expiry, revisions and boot epochs; the HA desired-state/contact sensors
+  expiry with bounded first-poll delivery and immediate cancellation on clear/replacement, revisions and boot epochs; the HA desired-state/contact sensors
   are not physical rendering acknowledgments. An idle device normally
   does not contact the local bridge when using on-demand routing.
 - Separate unprivileged bridge and narrowly scoped gateway controller.
@@ -26,7 +23,7 @@ integration does not administer the gateway.
   conntrack state and the display's own retry/cache behavior can delay
   the observed transition. No TLS interception, DNS rewriting, broad
   redirects, stored flight captures or upstream forwarding.
-- Pull-only, tagged multi-architecture Compose companion with named volumes and a network-disabled certificate service. The owner tested the rc.2 fresh and migrated Compose paths physically. See [installation](compose-install.md).
+- Pull-only, tagged multi-architecture Compose companion with named volumes and a network-disabled certificate service. The owner tested the rc.2 fresh and migrated Compose paths physically; RC1 also exercised HA registration and trust alignment. Automatic CA rotation coordinates pinned HA identity and routing-controller acknowledgments. See [installation](compose-install.md).
 
 ## Preserved laboratory evidence
 
@@ -75,6 +72,10 @@ Published candidate source `2c62a955fcb1536ac186e5b2959105f83b39ca15` was exerci
 - [#40](https://github.com/superdingo101/ha-flightwall-display/pull/40): isolated full Compose/HA CA handoff and retirement with actual routing controller and synthetic TLS traffic on amd64 and arm64. Candidate preparation was explicit; automated progression performed the transition. Active message revision/deadline retained. No physical device or live CA was involved.
 - [#41](https://github.com/superdingo101/ha-flightwall-display/pull/41): isolated published-image companion upgrade and pre-rotation rollback on amd64 and arm64 retaining enrollment, HA entry, CA and routing ownership. Candidate HA integration remained loaded throughout; actual prior-version HA code downgrade and post-rotation downgrade are not established.
 - All three main workflows passed after these acceptance PRs; the changes from the published RC1 source to that reviewed main head were tests only. See [#15](https://github.com/superdingo101/ha-flightwall-display/issues/15), [#24](https://github.com/superdingo101/ha-flightwall-display/issues/24), and [#28](https://github.com/superdingo101/ha-flightwall-display/issues/28) for the evidence trail.
+
+## v0.2.0 release-source checkpoint
+
+[PR #42](https://github.com/superdingo101/ha-flightwall-display/pull/42) promoted the accepted release metadata. Its reviewed head `d6be475d46831de446f13283cdaf8d25681ab733` was squash-merged as `6b3cfe1f0bbb0ad34f4c9c8290fdb93e2d8b6728`; main [repository validation](https://github.com/superdingo101/ha-flightwall-display/actions/runs/53100181263), [companion images](https://github.com/superdingo101/ha-flightwall-display/actions/runs/53100181296) and [lab acceptance](https://github.com/superdingo101/ha-flightwall-display/actions/runs/53100181309) passed at that commit. Compared with the physically tested RC1 source, the only runtime source change at this checkpoint was the integration manifest version; additional changes were tests and documentation. This is not proof of a stable tagged-image publication. Verify final source and published packages separately using the [release checklist](releasing.md).
 
 ## Remaining work
 

@@ -1,6 +1,6 @@
 # Proposed bridge architecture and control contract (M2)
 
-> **Historical design checkpoint (PR #4).** The proposal below is retained to preserve the original threat model, decisions and outstanding questions. It is not the current API or an installation guide. Later laboratory acceptance verified the two 20-character rows, mixed-case HA input normalization, dynamic message lifecycle, and scoped on-demand native flight recovery. See [development status and acceptance evidence](development-status.md), [laboratory acceptance](lab-acceptance.md), [on-demand routing](on-demand-routing.md) and [companion packaging](companion-packaging.md) for current implementation boundaries. No production approval is implied by merging this record.
+> **Historical M2 proposal (PR #4), not current API or deployment instructions.** Retained for the original threat model and design decisions; the draft checklist records that point in time, not current outstanding work. For the current accepted scope see [development status](development-status.md), [Compose installation](compose-install.md) and [security](../SECURITY.md).
 
 Status: **draft, not accepted for deployment**. Tracks [#3](https://github.com/superdingo101/ha-flightwall-display/issues/3); minimum hardware evidence in [#1](https://github.com/superdingo101/ha-flightwall-display/issues/1) is still open. See the [roadmap](roadmap.md) and [protocol observations](protocol-observations.md). No production installation or automatic network provisioning is implied by this decision record.
 

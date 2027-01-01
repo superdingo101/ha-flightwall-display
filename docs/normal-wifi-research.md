@@ -124,3 +124,11 @@ No blanket DNS redirection, broad routes to shared CDN addresses, competing
 DHCP servers, or disruptive changes to the household network. Existing
 hotspot functionality remains the tested fallback. A vendor-supported custom
 endpoint or display API would provide a simpler router-independent path.
+
+## v0.3.0 architecture decision gate
+
+The [initial research decision in #39](https://github.com/superdingo101/ha-flightwall-display/issues/39#issuecomment-8274861582) compares device-specific routing options. Public vendor product and FAQ documentation did not establish a supported local custom endpoint; seek official confirmation rather than using private app credentials. The [Archer A6 v2 stock guide](https://www.tp-link.com/us/user-guides/Archer-A6%26C6_V2/chapter-12-customize-your-network-settings) documents global DHCP gateway, reservations and destination-based static routes, not the required per-device gateway override. The [dnsmasq manual](https://dnsmasq.org/docs/dnsmasq-man.html) documents tagged DHCP options and host-specific tags, a candidate mechanism on compatible administrator-managed DHCP infrastructure; it is not a validated FlightWall installation.
+
+Two candidate paths are a Linux router already forwarding the device's traffic on ordinary Wi-Fi, or an explicitly assigned alternate gateway for only the display. A powered-off alternate gateway cannot forward traffic, even when the diversion lease itself fails open. Do not recommend household router firmware replacement, competing DHCP servers, or a global route change as a routine installation.
+
+Before any physical trial, require isolated tests for shared-ingress MAC and IPv4 binding, mismatched peers, a second unaffected client, direct L2 ingress, explicit same-LAN control, idle/clear/expiry/failure, ordinary HTTPS and unrelated traffic, and exact ownership/cleanup. Retain all destination and independent lease restrictions. Document forwarding, reverse path and recovery dependencies. A topology migration must preserve enrollment, identity and CA trust; never hand-edit volume JSON. The current dedicated gateway topology stays supported. An owner trial requires compatible, single-client routing or DHCP policy and an approved recovery plan.
