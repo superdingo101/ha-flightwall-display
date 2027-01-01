@@ -8,7 +8,7 @@ If Home Assistant or the routing controller is unavailable, the service retains 
 
 The integration's TLS health diagnostic includes `ha_rotation_identity`: `pending` means registration is waiting for the certificate service, `registered` means the existing identity matches, and `mismatch` means the saved HA identity does not match the pinned identity; `unavailable` means the required saved identity or overlapping trust could not be verified. Rotation cannot safely proceed in either case. A mismatch can occur after an HA configuration is lost or restored independently of the companion volumes. The service will not silently replace a previously registered identity. Resolve the underlying installation or restore the matching configuration rather than deleting credentials. Users manage their own backups.
 
-Check the TLS health diagnostic in HA after setup: Healthy, `ha_rotation_identity: registered`, and `ha_bridge_ca_trust_aligned: true` indicate successful registration and aligned trust at that time. Do not downgrade once candidate preparation or a trust transition has started; keep the matching versions running and inspect sanitized logs if a phase stalls.
+Check the TLS health diagnostic in HA after setup: Healthy, `ha_rotation_identity: registered`, and `ha_bridge_ca_trust_aligned: true` indicate successful registration and aligned trust at that time, not proof of a future successful rotation. The full automatic transition and retirement passed isolated CI; the owner live CA was not forced to rotate, and no forced rotation is part of routine operation. Do not downgrade once candidate preparation or a trust transition has started; keep the matching versions running and inspect sanitized logs if a phase stalls.
 
 ## Trust and scope
 

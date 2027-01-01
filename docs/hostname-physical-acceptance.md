@@ -1,6 +1,6 @@
 # Bounded hostname-mode physical acceptance (lab only)
 
-> Historical laboratory record: statements about pending tests describe that experiment's original checkpoint. For current rc.2 results and open limitations, see [development status](development-status.md) and [installation](compose-install.md).
+> **Historical bounded hostname-mode laboratory acceptance.** Pending tests below refer to the original checkpoint. For later Compose and v0.2.0-rc.1 evidence see [development status](development-status.md); use the [Compose guide](compose-install.md) for installation.
 
 Based on the successful static multi-address acceptance at
 `96e52925b73290954dc21226440e670092618dfd`. The routing controller is
@@ -353,4 +353,4 @@ Owner-reported Backup acceptance, December 28, 2026, at exact reviewed
 
 This is finite, sampled network evidence, not a new visual check, a
 multi-day soak, a reboot test, or proof of production readiness. The
-standard Compose lifecycle still needs its own physical acceptance.
+standard Compose lifecycle was a separate gate at this checkpoint; see the later rc.2 and v0.2.0-rc.1 physical acceptance in [development status](development-status.md).

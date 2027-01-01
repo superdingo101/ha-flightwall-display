@@ -1,6 +1,6 @@
 # Companion container packaging — draft acceptance phase
 
-> Historical RC1 bounded-trial path. For the Compose-native successor, use [the new installation design](compose-install.md). Do not run this installer for new deployments.
+> **Historical v0.1.0-rc.1 bounded-trial packaging record.** The host installer and procedures below are retired for new installations; remaining gates describe this earlier checkpoint. Use the current [three-service Compose guide](compose-install.md) and [acceptance evidence](development-status.md). Do not run this installer alongside the current companion.
 
 This increment implements the long-running service entry points and builds the
 companion's two containers. It is **not yet a supported installer or release**.

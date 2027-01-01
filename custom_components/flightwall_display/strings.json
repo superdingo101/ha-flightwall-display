@@ -31,7 +31,7 @@
       "invalid_connection": "Enter a valid private bridge URL and credential. Plain HTTP is permitted only on loopback. An optional PEM CA must be valid and used only with HTTPS.",
       "invalid_auth": "The bridge rejected the credential.",
       "cannot_connect": "Unable to connect to the bridge. Check the address, TLS trust and availability.",
-      "unsupported_bridge": "The bridge API or display capability is not supported by this test version."
+      "unsupported_bridge": "The bridge API or display capability is not supported by this version of FlightWall Display."
     },
     "abort": {
       "already_configured": "This display is already configured.",
@@ -90,7 +90,7 @@
         },
         "duration": {
           "name": "Duration",
-          "description": "Minimum message lifetime in seconds. If no device poll is served during that time, wait up to two additional minutes. A served poll does not confirm the display rendered the message."
+          "description": "Message lifetime in seconds from acceptance (10–3600, default 60). If no device poll is served during that time, delivery remains eligible for up to two additional minutes. A served poll does not confirm the display rendered the message."
         }
       }
     },

@@ -1,6 +1,7 @@
 # On-demand stock-flight restoration (laboratory draft)
 
-> **Historical bounded laboratory design and static-scope acceptance record (PRs #7–#8).** The optional runtime hostname mode and later fault/soak experiments have since passed bounded owner-run network acceptance; see [hostname physical acceptance](hostname-physical-acceptance.md) and [development status](development-status.md). The standard Compose trial is a separate implementation described in [companion packaging](companion-packaging.md). The procedures and open gates below describe the earlier experiment, not a supported production installation. Do not run older snapshots concurrently with the companion.
+> **Historical laboratory design and static-scope acceptance (PRs #7–#8).** Runtime hostname scope and fault/soak experiments later passed bounded owner acceptance. For the accepted Compose deployment see [development status](development-status.md) and [installation](compose-install.md). The old commands and open gates below describe this earlier checkpoint; do not run old snapshots alongside the companion.
+
 This is the first phase of normal-flight coexistence. It is a proposed
 **bounded gateway experiment**, not a deployment or release instruction.
 PR #5's fixed-diversion message lifecycle was physically accepted on Mini

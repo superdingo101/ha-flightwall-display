@@ -1,49 +1,22 @@
-# FlightWall local laboratory bridge (draft alpha)
+# FlightWall local bridge
 
-This is a **local-only, temporary experiment for the owner's Mini 4.2.6**.
-It is not yet a supported deployment, stock-flight relay, or public HACS release.
-No request is forwarded to the vendor. There are no network modifications,
-firmware changes, vendor credentials, captured aircraft records or opaque
-metadata in this implementation.
+The bridge is one component of the current three-service Compose deployment. For a supported v0.2.0 installation use the [Compose guide](../docs/compose-install.md), not the historical development entry points. The tested hardware is one stock FlightWall Mini, firmware 4.2.6 / app 5.2.0.
 
 ## Architecture
 
-The separate device listener answers POST /v2/flights only from the enrolled
-IPv4 peer, with an independently authored MessagePack message or empty list.
-The control listener accepts a private bearer token and exposes discovery, status,
-and compare-and-set message/clear actions, with bounded requests, expiration,
-and no persistent message history. Both listeners are explicitly bound; the
-control listener requires TLS outside loopback. The device listener is HTTP
-because the observed firmware polls HTTP. Do not expose either listener publicly.
-IP peer filtering is not cryptographic device authentication: an isolated network
-and independently expiring device-specific diversion are still required before
-physical tests.
+The device listener accepts bounded POST requests to `/v2/flights` only from the enrolled IPv4 peer and returns independently authored MessagePack message data or an empty response. The control listener uses a private bearer token and verified HTTPS outside loopback, exposes status and message/clear operations, and retains no persistent message history. One enrolled display and one current message are supported. The stock device channel is plaintext HTTP; IPv4 peer filtering is not cryptographic authentication. Do not expose either listener publicly.
 
-One configured display, one active message, a fixed HOME ASSISTANT heading,
-and two text rows are supported in this prototype. The No Logo profile is:
-row 1 Airline, row 2 Empty/Empty, row 3 Origin, row 4 Aircraft type, row 5 Empty/Empty.
-The app declares 20-character full rows. The physical profile test used 16
-characters per message line; a 20-character origin previously rendered, and
-the aircraft-name 20-character limit still needs a physical test. Text is
-restricted to uppercase ASCII letters, digits and spaces. An omitted line 2 is
-encoded as a space to avoid the observed N/A placeholder.
+The fixed, manually selected [No Logo slot mapping](../docs/compose-install.md#prepare-the-display) supports an optional 1–14-character heading and two 20-character message lines. Nonblank required text uses ASCII letters, digits and spaces; lowercase is normalized. An empty optional second line is encoded as a space to avoid the observed N/A placeholder. Expiry is monotonic; bounded first-poll delivery extends eligibility by at most two minutes, not a rendering guarantee. Clear and replacement cancel pending delivery.
 
-A clear or expired message returns an empty response (the observed no-flight
-clock), **not stock flight data**. Stopping the bridge alone does not restore
-routing. If a future experiment uses diversion, its independent cleanup must
-restore normal routing even if the bridge crashes. Do not run an always-on
-diversion with this prototype.
+The bridge itself neither forwards vendor requests nor modifies routing. The separate routing controller diverts only new matching connections for the enrolled device while a message is active; its short kernel lease expires on failure. When idle, new connections go to the native flight service. Existing connections and screen caching can delay recovery. The isolated certificate service owns the CA signing key; see [automatic CA rotation](../docs/automatic-ca-rotation.md). The bridge runs unprivileged and receives neither the signing key nor NET_ADMIN.
 
-## Automated verification
+## Development verification
 
-From repository root, use a disposable environment:
+From the repository root, in a disposable Python 3.12 environment:
 
 ```sh
 python -m pip install -r bridge/requirements-prototype.txt
 PYTHONPATH=bridge python -m unittest discover -s bridge/tests -v
 ```
 
-The tests use invented data and loopback networking only. See
-[lab acceptance instructions](../docs/lab-acceptance.md) for the HA test setup
-and remaining gates. See [protocol evidence](../docs/protocol-observations.md)
-and [architecture tracker](https://github.com/superdingo101/ha-flightwall-display/issues/3).
+Tests use invented data and isolated networking. See [contributing](../CONTRIBUTING.md) for full CI, [acceptance evidence](../docs/development-status.md) for physical and isolated results, and [protocol observations](../docs/protocol-observations.md) for historical research. Never run old lab snapshots alongside the standard companion.
