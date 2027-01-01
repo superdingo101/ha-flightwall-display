@@ -64,4 +64,21 @@ jobs:
       - run: docker build --target bridge -t flightwall-bridge:ci bridge
       - run: docker build --target routing -t flightwall-routing:ci bridge
       - run: docker build -t flightwall-certificates:ci deploy
+      - name: Pull reviewed releases and retrieve matching Compose files
+        run: |
+          set -euo pipefail
+          mkdir .release-compose
+          for release in v0.1.0 v0.2.0-rc.1; do
+            case "$release" in
+              v0.1.0) sha=beaf1ff057a12ac773ad359d94120c3119385a68 ;;
+              v0.2.0-rc.1) sha=2c62a955fcb1536ac186e5b2959105f83b39ca15 ;;
+            esac
+            git fetch --no-tags --depth=1 origin "$sha"
+            git show "$sha:compose.yaml" > ".release-compose/$release.yaml"
+            for component in bridge routing certificates; do
+              image="ghcr.io/superdingo101/flightwall-$component:$release"
+              docker pull "$image"
+              test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")" = "$sha"
+            done
+          done
       - run: PYTHONPATH=.:bridge python -c 'import homeassistant; import pytest; raise SystemExit(pytest.main(["tests/ha/compose_rotation_acceptance.py", "-q"]))'
