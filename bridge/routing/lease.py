@@ -339,13 +339,17 @@ class NftLease:
         subprocess.run([NFT, '-f', '-'], input=batch, text=True, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=NFT_TIMEOUT)
 
-    def start(self):
+    def _scope_rules(self):
         c, t = self.config, self.table
+        return (f'add rule ip {t} preroute iifname "{c.interface}" ip saddr {c.device} '
+                f'ip daddr @active_targets tcp dport 80 dnat to {c.listener}:{c.device_port}\n')
+
+    def start(self):
+        t = self.table
         batch = (f'create table ip {t}\n'
-                   f'add set ip {t} active_targets {{ type ipv4_addr; flags timeout; }}\n'
-                   f'add chain ip {t} preroute {{ type nat hook prerouting priority -101; policy accept; }}\n'
-                   f'add rule ip {t} preroute iifname "{c.interface}" ip saddr {c.device} '
-                   f'ip daddr @active_targets tcp dport 80 dnat to {c.listener}:{c.device_port}\n')
+                 f'add set ip {t} active_targets {{ type ipv4_addr; flags timeout; }}\n'
+                 f'add chain ip {t} preroute {{ type nat hook prerouting priority -101; policy accept; }}\n'
+                 + self._scope_rules())
         if self.owner_marker is not None:
             batch += f'add chain ip {t} {self.owner_marker}\n'
         self.apply(batch)
