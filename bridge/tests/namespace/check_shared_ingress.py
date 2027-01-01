@@ -67,7 +67,7 @@ def check():
     if (os.geteuid() != 0
             or {entry['ifname'] for entry in json.loads(cmd('ip', '-j', 'link', 'show'))} != {'lo'}
             or json.loads(cmd('ip', '-j', 'route', 'show'))
-            or json.loads(cmd('nft', '-j', 'list', 'tables'))['nftables'][1:]):
+            or any('table' in entry for entry in json.loads(cmd('nft', '-j', 'list', 'tables'))['nftables'])):
         raise RuntimeError('requires root in a fresh isolated network namespace')
 
     cfg = Settings('fwlan0', DEVICE, GATEWAY, 18080, (), GATEWAY, 18081,
@@ -170,6 +170,8 @@ def check():
         poll('CONTROL', ns=other, source=OTHER, target=GATEWAY, port=18081)
         poll('L2', target=OTHER)
         poll(None, target=GATEWAY, port=18080)
+        poll(None, ns=other, source=OTHER, target=GATEWAY, port=18080)
+        poll(None, ns=upstream, source='10.43.0.2', target=GATEWAY, port=18080)
 
         # Correct IPv4 with a different MAC: avoid duplicate addresses, move
         # the enrolled IP temporarily to the other peer and clear stale ARP.
@@ -181,6 +183,9 @@ def check():
         poll(None, ns=other, source=DEVICE, target=GATEWAY, port=18080)
         inside(other, 'ip', 'addr', 'del', DEVICE + '/24', 'dev', 'peer0')
         inside(device, 'ip', 'addr', 'add', DEVICE + '/24', 'dev', 'peer0')
+        # Removing the primary address can also remove the connected and
+        # default routes. Restore the original client's explicit gateway.
+        inside(device, 'ip', 'route', 'replace', 'default', 'via', GATEWAY, 'dev', 'peer0')
         cmd('ip', 'neigh', 'flush', 'dev', cfg.interface)
         route.renew(5000, destinations=(ANOTHER,))
         poll('NORMAL')
