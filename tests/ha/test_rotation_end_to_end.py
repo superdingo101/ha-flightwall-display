@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import asyncio
 import hashlib
+import json
 import os
 from pathlib import Path
 import ssl
+import sys
 from unittest.mock import patch
 from uuid import uuid4
 
 from aiohttp.test_utils import TestServer
+from aiohttp import web
 from homeassistant.config_entries import SOURCE_USER
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
@@ -34,7 +38,8 @@ def hass_storage():
     return {}
 
 
-async def test_automatic_rotation_from_existing_enrollment_through_retirement(hass, tmp_path, monkeypatch):
+@pytest.mark.parametrize('real_controller', [False, True], ids=['synthetic-controller', 'https-controller'])
+async def test_automatic_rotation_from_existing_enrollment_through_retirement(hass, tmp_path, monkeypatch, real_controller):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'deploy'))
     import compose_pki as pki
     import certificates as certs
@@ -87,6 +92,15 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
         original_context.set_servername_callback(lambda sock, _name, _initial: setattr(sock, 'context', active[0]))
         control, _ = make_apps(enrollment, state, tls_status=lambda: tls,
                                tls_rotation_bundle=lambda: offered[0], rotation_exchange=exchange)
+        responses = []
+
+        @web.middleware
+        async def observe_response(request, handler):
+            response = await handler(request)
+            responses.append(response.status)
+            return response
+
+        control.middlewares.insert(0, observe_response)
         server = TestServer(control)
         await server.start_server(ssl=original_context)
         boot, clock = str(uuid4()), [10_000_000_000]
@@ -110,6 +124,47 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
             reporter = attestation.RotationAttestor(state_dir, enrollment.display_id, boot_id=boot,
                                                     clock=lambda: clock[0])
             reporter.observe({'id': enrollment.display_id, 'epoch': state.epoch, 'tls': tls}, context, leaf_der)
+
+        async def issue_controller_receipt(*, invalid_token=False):
+            if not real_controller:
+                await hass.async_add_executor_job(controller_receipt)
+                return
+            # StatusClient owns SIGALRM and must run in its own main thread.
+            # Keep the real HA event loop alive while the separate controller
+            # opens a fresh authenticated TLS connection to the actual bridge.
+            code = '''
+import json, os, sys
+from types import SimpleNamespace
+import flightwall_trust
+from routing import attestation, lease
+data = json.load(sys.stdin)
+flightwall_trust.ROOT_UID = os.getuid()
+attestation.ROOT_UID = os.getuid()
+config = SimpleNamespace(control="127.0.0.1", control_port=data["port"],
+    ca_file=data["ca"], token=data["token"], display_id=data["display_id"])
+proof = attestation.RotationAttestor(data["state"], data["display_id"],
+    boot_id=data["boot"], clock=lambda: data["clock"])
+lease.StatusClient(config, attestor=proof).read()
+'''
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, '-c', code,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            params = {'port': server.make_url('/').port, 'ca': str(routing / 'ca.pem'),
+                      'token': ('x' * 43 if invalid_token else installation['token']),
+                      'display_id': enrollment.display_id, 'state': str(state_dir),
+                      'boot': boot, 'clock': clock[0]}
+            try:
+                _, errors = await asyncio.wait_for(child.communicate(json.dumps(params).encode()), timeout=15)
+            finally:
+                if child.returncode is None:
+                    try:
+                        child.kill()
+                    except ProcessLookupError:
+                        pass
+                    await asyncio.shield(child.wait())
+            assert child.returncode == 0, errors.decode(errors='replace')
 
         try:
             result = await hass.config_entries.flow.async_init('flightwall_display', context={'source': SOURCE_USER})
@@ -143,7 +198,13 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
             assert entry.runtime_data.trusted_ca_sha256 == roots
             assert await hass.async_add_executor_job(tick) == 'awaiting_controller'
             clock[0] += 1
-            await hass.async_add_executor_job(controller_receipt)
+            if real_controller:
+                responses.clear()
+                await issue_controller_receipt(invalid_token=True)
+                assert 401 in responses
+                assert not (state_dir / 'rotation-attestation.json').exists()
+                assert await hass.async_add_executor_job(tick) == 'awaiting_controller'
+            await issue_controller_receipt()
             assert await hass.async_add_executor_job(tick) == 'awaiting_home_assistant'
             # A cached in-memory overlap must not mask lost durable trust.
             saved_trust = Path(entry.runtime_data._rotation_store.path)
@@ -178,7 +239,7 @@ async def test_automatic_rotation_from_existing_enrollment_through_retirement(ha
             clock[0] += 1
             assert await hass.async_add_executor_job(tick) == 'awaiting_controller'
             clock[0] += 1
-            await hass.async_add_executor_job(controller_receipt)
+            await issue_controller_receipt()
             assert await hass.async_add_executor_job(tick) == 'awaiting_home_assistant'
             await entry.runtime_data.async_refresh()
             assert await hass.async_add_executor_job(tick) == 'retired'

@@ -174,6 +174,29 @@ async def test_custom_heading_action_and_validation(hass, local_bridge):
         assert local_bridge[0].revision == revision
 
 
+async def test_late_device_poll_delivers_expired_duration_once(hass, local_bridge):
+    """HA diagnostics must report pending until a late device poll completes."""
+    state, now, enrollment, _, device_client = local_bridge
+    entry = await setup_entry(hass, local_bridge)
+    device = get_device(hass, entry)
+    await hass.services.async_call(DOMAIN, "show_message", {
+        "device_id": device.id, "line1": "LATE POLL", "duration": 10,
+    }, blocking=True)
+    original_revision = state.revision
+    now[0] += 11
+    await entry.runtime_data.async_refresh()
+    sensor = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{enrollment.display_id}_desired_state")
+    assert hass.states.get(sensor).state == "message"
+    assert hass.states.get(sensor).attributes["delivery_pending"] is True
+    assert state.status()["remaining_seconds"] == 0
+    assert (await poll(device_client))["f"][0]["orig"] == "LATE POLL"
+    assert state.status()["last_served_revision"] == original_revision
+    assert await poll(device_client) == {"v": 1, "f": []}
+    await entry.runtime_data.async_refresh()
+    assert hass.states.get(sensor).state == "idle"
+
+
 async def test_unavailable_bridge_and_recovery(hass, local_bridge):
     from custom_components.flightwall_display.client import BridgeUnavailable
 
