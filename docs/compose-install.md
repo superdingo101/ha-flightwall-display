@@ -1,8 +1,6 @@
 # Install the Compose companion
 
-These instructions apply to **v0.1.0**. The companion has been tested with a FlightWall Mini on one owner-managed gateway; other setups and firmware may behave differently. The older rc.1 tag does not contain the certificate service; do not use it with these instructions. No host Python installer, systemd units, Docker socket mounts, runtime pip installs or local image builds are required.
-
-For releases that include background CA rotation, see [Automatic local CA rotation](automatic-ca-rotation.md). The v0.1.0 maintenance instructions below remain applicable to v0.1.0.
+These instructions apply to **v0.2.0**. The companion has been tested with a FlightWall Mini on one owner-managed gateway; other setups and firmware may behave differently. No host Python installer, systemd units, Docker socket mounts, runtime pip installs or local image builds are required. For v0.1.0 use that release's [installation guide](https://github.com/superdingo101/ha-flightwall-display/blob/v0.1.0/docs/compose-install.md).
 
 ## Requirements
 
@@ -12,7 +10,7 @@ For releases that include background CA rotation, see [Automatic local CA rotati
 
 ## Install
 
-Download `compose.yaml` and `.env.example` from the matching [release tag](https://github.com/superdingo101/ha-flightwall-display/tree/v0.1.0) into one directory of your choosing. Copy `.env.example` to `.env`. Set the release tag, dedicated interface, display IP, ingress gateway IP, and control LAN IP. The optional display label and ports default to safe local values; use a reserved address for each endpoint. The label is used on first enrollment. The topology is stored with the enrollment; changing it is not an ordinary image upgrade and is deliberately rejected until an explicit migration procedure exists.
+Download `compose.yaml` and `.env.example` from the matching [release tag](https://github.com/superdingo101/ha-flightwall-display/tree/v0.2.0) into one directory of your choosing. Copy `.env.example` to `.env`. Set `FLIGHTWALL_VERSION=v0.2.0`, dedicated interface, display IP, ingress gateway IP, and control LAN IP. The optional display label and ports default to safe local values; use a reserved address for each endpoint. The label is used on first enrollment. The topology is stored with the enrollment; changing it is not an ordinary image upgrade and is deliberately rejected until an explicit migration procedure exists.
 
 ```sh
 cp .env.example .env
@@ -32,7 +30,7 @@ docker compose exec -T bridge cat /config/ca.pem
 docker compose exec -T bridge cat /config/token
 ```
 
-The second command prints a private credential to your terminal; do not post it in an issue, transcript or screenshot. Paste only the public CA certificate into the CA field, not a signing key or server key. Do not disable TLS verification. If migrating from RC1, update the existing test enrollment's trusted CA if it still trusts the old lab CA, keeping its token and device ID.
+The second command prints a private credential to your terminal; do not post it in an issue, transcript or screenshot. Paste only the public CA certificate into the CA field, not a signing key or server key. Do not disable TLS verification. Keep the enrolled HA instance and companion on matching releases. After setup, the TLS health sensor should become Healthy, with attributes `ha_rotation_identity: registered` and `ha_bridge_ca_trust_aligned: true`. Registration runs automatically; allow time for initialization and HA refresh. See [automatic CA rotation](automatic-ca-rotation.md) if registration does not complete.
 
 ## Operation
 
@@ -42,14 +40,33 @@ docker compose restart
 docker compose down
 ```
 
-All three services use `unless-stopped`. The controller's kernel lease is independent of Docker restart behavior; the bridge always starts idle after restart, with stable enrollment. `down` removes the service containers but keeps all four volumes. Users manage their own backups. The four volumes contain credentials, the CA private key, and routing ownership state; protect any backups and retain the matching Compose and environment files. The owner reported a successful rc.2-to-v0.1.0 upgrade and subsequent message and flight display; installation output and image digests were not captured. Rollback has not been physically verified. For a future supported upgrade, consult that release's compatibility notes before changing the tag:
+All three services use `unless-stopped`. The controller's kernel lease is independent of Docker restart behavior; the bridge always starts idle after restart, with stable enrollment. Ordinary `down` removes containers but preserves the five named volumes (bridge-config, routing-config, routing-state, pki and rotation-exchange). Preserve the volumes, HA configuration and matching Compose/environment files; users manage their own backups. Protect credentials, CA private keys and HA private identity storage.
 
-```sh
-docker compose pull
-docker compose up -d
-```
+Do not use `latest`, mix release versions, or use `down -v` for ordinary maintenance. Volume deletion can destroy credentials, CA trust and durable routing ownership. If an abrupt stop leaves an inert table, restart with the same ownership volume, let the controller reclaim its table, and stop cleanly. Never flush unrelated nftables rules. Changing the enrolled network topology is not a supported image upgrade.
 
-Do not use `latest`, mix release versions, or use `down -v` for ordinary maintenance. Volume deletion destroys credentials/CA and the durable routing ownership record. If an abrupt stop left an inert table, restart with the same ownership volume, let the controller reclaim its table, and stop cleanly before considering destructive removal. Never flush unrelated nftables rules. Destructive reset/CA rotation and changed-network migration are separate acceptance work, not implemented by these commands.
+## Upgrade from v0.1.0 or v0.2.0-rc.1
+
+Keep the existing project name, enrollment, network values and named volumes. Do not create a new project or re-enroll. Choose a time when no important message is active.
+
+1. Preserve your existing Compose and environment files and your normal protected backups of the companion volumes and HA configuration. Confirm the current TLS connection is healthy. If CA rotation is already in progress on a candidate installation, let it finish before upgrading; do not downgrade or interrupt a transition deliberately.
+2. Stop the old project cleanly with `docker compose stop routing bridge certificates`.
+3. Replace `compose.yaml` with the one from the [v0.2.0 tag](https://github.com/superdingo101/ha-flightwall-display/tree/v0.2.0). Change only the release setting in the existing `.env` to `FLIGHTWALL_VERSION=v0.2.0`. The new Compose definition adds the rotation-exchange volume; changing the tag alone is insufficient when upgrading v0.1.0.
+4. Start the prebuilt images:
+
+   ```sh
+   docker compose config --quiet
+   docker compose pull
+   docker compose up -d --no-build
+   docker compose ps
+   ```
+
+5. Update the HA custom integration from the same release and restart HA. Retain the existing config entry and CA; do not create a second enrollment. Check the TLS health/registration attributes above, show a test message and verify normal flights resume.
+
+When updating a current v0.2.0-rc.1 installation, leave its existing exchange volume intact. No manual CA replacement is needed. If the upgrade fails, inspect service status and sanitized logs. Stopping the routing service fails open to normal flight routing for new connections.
+
+### Rollback boundaries
+
+A published v0.1.0 → v0.2.0-rc.1 companion upgrade and rollback **before any CA rotation candidate was prepared** passed isolated CI on both supported architectures with the candidate HA integration retained throughout. This is not a tested HA integration downgrade or physical rollback. If a rollback is necessary before a rotation starts, stop the new containers cleanly, preserve all volumes including the exchange volume and HA identity, restore the exact previous Compose and environment files, and use the previous version's images. Do not delete certificates or credentials. Once rotation has started (including candidate preparation), or if its state is uncertain, do not downgrade: keep the matching HA and companion configuration and seek help with sanitized logs. An older version cannot participate in the trust handoff.
 
 ## Hostname warnings
 
@@ -59,32 +76,21 @@ To inspect recent events use `docker compose logs --since=1h routing`. A message
 
 ## Certificate maintenance
 
-The network-disabled certificate service owns the CA signing key in its own volume, which neither the unprivileged bridge nor the routing controller mounts. Bridge and routing only receive their required read-only configuration and the public CA. Only the routing container has NET_ADMIN in the host network namespace; the certificate service has limited file-management capabilities. There is no host filesystem bind by default. The certificate service periodically checks and generates a new 365-day server leaf when fewer than 30 days remain (hourly checks). The initial CA lasts five years; the CA is never silently rotated. A supported, tested CA rotation and trust-update procedure does not yet exist; plan to retain the CA and follow future release guidance before it expires. A warning begins at 400 days remaining, and renewal requires enough CA lifetime to cover a fresh leaf. CA rotation and HA trust update require a dedicated explicit procedure before that deadline; no internet or ACME service is needed.
+The network-disabled certificate service owns the CA signing key in a volume that neither the bridge nor routing controller mounts. The default deployment uses a shared exchange volume for public transition data. Only the routing container receives NET_ADMIN in the host network namespace; the bridge runs unprivileged.
 
-The new leaf is verified locally for the signing chain, IP and matching key, then atomically published in the same volume. The bridge independently verifies the new generation on TLS handshakes and retains its last valid context if validation fails. There is no automatic live HTTPS rollback by the offline certificate service. The owner observed continued display behavior and a subsequent HA action after forced renewal; the internal message revision and deadline were not independently measured. When directed to test early renewal:
+Server leaf renewal and local CA rotation operate in the background. When the CA approaches expiry, the certificate service prepares a candidate and waits for verified Home Assistant and routing-controller acknowledgments before switching the bridge certificate and retiring the old CA. There is no internet or ACME dependency and no routine user-facing rotation flow. Keep HA connected and the matching companion services running; an extended outage until certificate expiration can interrupt authenticated messaging. A healthy TLS connection alone is not proof of future rotation readiness: check that HA identity registration and CA trust alignment also succeed.
 
-```sh
-docker compose exec -T certificates python -m compose_pki --once --force-renew
-```
+See [automatic local CA rotation](automatic-ca-rotation.md) for trust boundaries, registration, failure behavior and troubleshooting. Never delete keys or regenerate an enrollment simply because registration or renewal is delayed.
 
-Check HA's certificate diagnostic and continued authenticated connection afterward. No CA change or service restart is intended. On failure inspect `docker compose logs certificates` (sanitized), and use protected volume backups, not credential deletion.
-
-## RC1 staged migration (only for existing testers)
-
-Fresh installations do not need this. With the old lab and RC1 trial stopped and their native routing restored, keep `/var/lib/flightwall-display` intact. Use the new, empty Compose project volumes, matching RC1 network values in `.env`, and a reviewed release with migration support. Import from the verified RC1 staged directory read-only **before** starting the project:
+No forced rotation is required for ordinary operation. For version-specific maintenance or troubleshooting, inspect the sanitized certificate service logs:
 
 ```sh
-docker compose run --rm --no-deps -v /var/lib/flightwall-display:/migration:ro certificates --once --import-staged /migration
-docker compose up -d
+docker compose logs --tail=50 certificates
 ```
 
-This transfers the display ID, token and CA key/certificate without modifying the old files; it generates a fresh leaf under that same CA. The staged source must match the fixed RC1 layout and have no existing routing owner ID. The import refuses an already initialized installation. The older lab container and RC1 installer are not automatically removed or started. Normal installations never use the migration mount.
+## Legacy staged installations
 
-## Status and remaining work
+If you are still running the original v0.1.0-rc.1 staged host installer, follow the [v0.1.0 migration guide](https://github.com/superdingo101/ha-flightwall-display/blob/v0.1.0/docs/compose-install.md#rc1-staged-migration-only-for-existing-testers) before moving to v0.2.0. Fresh installations and ordinary Compose upgrades do not need its temporary migration mount.
 
-The owner tested fresh and imported Compose installations on an arm64 gateway with a FlightWall Mini and disposable HA: display, replacement, expiry and clear, normal-flight recovery, graceful restart, bridge stop/restart, abrupt controller stop and forced leaf renewal. Earlier bounded laboratory tests covered bridge/controller crashes and control outage. These are limited observations, not a compatibility or uptime guarantee.
-
-Outstanding work includes investigating intermittent hostname-scope warnings, a supported CA rotation procedure, version-compatible rollback, longer operation and independent external testing. Physical renewal tests did not independently measure the active revision or deadline. User-managed backup is outside the project's operation; safeguard your volumes and credentials.
-
-For the detailed release plan see [development status](development-status.md) and the [roadmap](roadmap.md).
+For tested configurations and limits see [compatibility](compatibility.md). For detailed release evidence see [development status](development-status.md).
 

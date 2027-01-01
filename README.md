@@ -4,16 +4,17 @@ Show Home Assistant messages on your FlightWall Mini while keeping its normal fl
 
 FlightWall Display is an independent Home Assistant integration. It works with the display's existing firmware—there's no need to open the enclosure.
 
-> See [releases](https://github.com/superdingo101/ha-flightwall-display/releases) for downloads and release notes.
+> Current release: [v0.2.0](https://github.com/superdingo101/ha-flightwall-display/releases/tag/v0.2.0). See [what's new](CHANGELOG.md).
 
 ## Features
 
 - **Show a message** from Home Assistant's Actions screen, a script, or an automation.
 - **Replace or clear a message**, or let it expire automatically.
 - **Return to flights** when no Home Assistant message is active.
-- **See connection and message status** in Home Assistant.
+- **Customize the message heading**, or keep the default `HOME ASSISTANT`.
+- **See message and certificate health** in Home Assistant; local certificates are maintained automatically.
 
-Messages have a fixed `HOME ASSISTANT` heading and up to two lines of your text. Each line supports up to 20 ASCII letters, numbers, and spaces; lowercase letters are converted to uppercase. The duration can be set from 10 seconds to one hour.
+Messages have a heading of up to 14 characters and up to two lines of 20 characters each. Use ASCII letters, numbers and spaces; lowercase is converted to uppercase. Set a duration from 10 seconds to one hour.
 
 ## What you need
 
@@ -31,17 +32,18 @@ The companion runs on the gateway using prebuilt Docker images. When a message i
 
 ## Show a message
 
-In Home Assistant, open **Developer Tools → Actions** and choose **FlightWall Display: Show local message**. Select your display, enter one or two lines, and choose how long the message should remain active. Use **Clear local message** to remove it early.
+In Home Assistant, open **Developer Tools → Actions** and choose **FlightWall Display: Show local message**. Select your display, enter one or two lines and an optional heading, and choose the message duration. Use **Clear local message** to remove it early.
 
 You can also call these actions from your own automations and scripts—for example, when a door opens or a calendar event is about to begin. See [using Home Assistant states in messages](docs/ha-templates.md) for a complete automation example.
 
 ## Good to know
 
 - Messages temporarily replace flights; they are not overlaid on or interspersed with flight information.
-- In v0.1.0, the timer starts when the message is accepted and the message expires at the end of that duration, even if the display has not polled. Clear or replacement takes effect immediately. A successful response does not confirm the screen rendered it, and an offline display may miss the message.
+- The timer starts when the message is accepted. If it has not yet been served to the display when the timer expires, it remains eligible for up to two additional minutes. Clear or replacement cancels pending delivery immediately. A served response does not confirm the screen rendered it.
 - One display and controller are supported per gateway. Other FlightWall models and firmware versions have not been verified.
 - Keep the bridge credential and private CA key secret. Docker volumes hold the enrollment and certificate data; ordinary `docker compose down` preserves them, while `down -v` deletes them.
-- Server certificates renew automatically. A supported CA rotation procedure is not yet available; see [certificate maintenance](docs/compose-install.md#certificate-maintenance).
+- The local CA and server certificate are maintained automatically with a matching companion and HA integration. See [certificate maintenance](docs/compose-install.md#certificate-maintenance).
+- Being on the same home Wi-Fi is not sufficient: the display's network traffic must pass through a compatible gateway. Ordinary home-network support is [under investigation](https://github.com/superdingo101/ha-flightwall-display/issues/39).
 
 ## Help and information
 
